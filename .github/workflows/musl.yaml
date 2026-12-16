@@ -108,8 +108,7 @@ jobs:
             --release \
             --locked \
             --target "$TARGET" \
-            -p concord-desktop \
-            --features jemalloc
+            -p concord-desktop
 
       - name: Inspect binary
         shell: bash
