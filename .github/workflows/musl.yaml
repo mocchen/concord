@@ -68,7 +68,6 @@ jobs:
             binutils \
             file
 
-          # Locate libclang
           libclang=$(find /usr/lib \
             \( -name 'libclang.so' -o -name 'libclang.so.*' \) \
             2>/dev/null | head -n 1)
@@ -89,36 +88,56 @@ jobs:
           mkdir -p "$RUNNER_TEMP/zig"
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
 
-          # Zig provides both C and C++ musl toolchains. musl-tools only has
-          # musl-gcc; BoringSSL requires a C++ compiler as well.
-          cat > "$RUNNER_TEMP/musl-cc" <<EOF
-          #!/bin/sh
-          exec "$RUNNER_TEMP/zig/zig" cc -target "$ZIG_ARCH-musl" "\$@"
+          # cc-rs / CMake pass `--target=aarch64-unknown-linux-musl`, which Zig
+          # rejects (it has no `unknown` vendor). Strip every target flag and
+          # supply our own canonical `-target <arch>-linux-musl`.
+          cat > "$RUNNER_TEMP/musl-cc" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --target=*|-target=*) shift ;;
+              --target|-target) shift 2 ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec "$RUNNER_TEMP/zig/zig" cc -target "$ZIG_ARCH-musl" "${args[@]}"
           EOF
 
-          cat > "$RUNNER_TEMP/musl-cxx" <<EOF
-          #!/bin/sh
-          exec "$RUNNER_TEMP/zig/zig" c++ -target "$ZIG_ARCH-musl" "\$@"
+          cat > "$RUNNER_TEMP/musl-cxx" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --target=*|-target=*) shift ;;
+              --target|-target) shift 2 ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec "$RUNNER_TEMP/zig/zig" c++ -target "$ZIG_ARCH-musl" "${args[@]}"
           EOF
 
           chmod +x "$RUNNER_TEMP/musl-cc" "$RUNNER_TEMP/musl-cxx"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-          # Verify native musl C and C++ compilers.
           echo "=== musl C compiler ==="
           "$RUNNER_TEMP/musl-cc" -dumpmachine
-          "$RUNNER_TEMP/musl-cc" -v
 
           echo "=== musl C++ compiler ==="
           "$RUNNER_TEMP/musl-cxx" -dumpmachine
 
+          # Smoke-test both compilers with the same flags cc-rs uses.
           echo 'int main(void) { return 0; }' > /tmp/musl-test.c
-          "$RUNNER_TEMP/musl-cc" /tmp/musl-test.c -o /tmp/musl-test-c
+          "$RUNNER_TEMP/musl-cc" -O3 -fPIC --target=aarch64-unknown-linux-musl \
+            /tmp/musl-test.c -o /tmp/musl-test-c
           file /tmp/musl-test-c
 
-          echo '#include <vector>
-          int main(void) { std::vector<int> v; return static_cast<int>(v.size()); }' > /tmp/musl-test.cc
-          "$RUNNER_TEMP/musl-cxx" /tmp/musl-test.cc -o /tmp/musl-test-cxx
+          printf '#include <vector>\nint main() { std::vector<int> v; return (int)v.size(); }\n' \
+            > /tmp/musl-test.cc
+          "$RUNNER_TEMP/musl-cxx" -O3 -fPIC --target=aarch64-unknown-linux-musl \
+            /tmp/musl-test.cc -o /tmp/musl-test-cxx
           file /tmp/musl-test-cxx
 
       - name: Configure musl toolchain
@@ -180,7 +199,6 @@ jobs:
           echo "=== Dynamic dependencies ==="
           readelf -d "$BIN" || true
 
-          # Check whether the binary contains a dynamic interpreter.
           if readelf -l "$BIN" | grep -q 'INTERP'; then
             echo "::warning::Binary has a dynamic interpreter."
           else
