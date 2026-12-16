@@ -88,39 +88,41 @@ jobs:
           mkdir -p "$RUNNER_TEMP/zig"
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
 
-          # cc-rs / CMake pass `--target=aarch64-unknown-linux-musl`, which Zig
-          # rejects (it has no `unknown` vendor). Strip every target flag and
-          # supply our own canonical `-target <arch>-linux-musl`.
-          cat > "$RUNNER_TEMP/musl-cc" <<'EOF'
-          #!/usr/bin/env bash
-          set -euo pipefail
+          # crates/tsnet/build.rs starts `go build` with env_clear() and does
+          # not pass RUNNER_TEMP or ZIG_ARCH. Bake every path and the target
+          # triple into the wrapper so it needs no environment at runtime.
+          zig_bin="$RUNNER_TEMP/zig/zig"
+          target_triple="${ZIG_ARCH}-musl"
+          cache_dir="$RUNNER_TEMP/zig-cache"
+          global_cache_dir="$RUNNER_TEMP/zig-cache-global"
+          mkdir -p "$cache_dir" "$global_cache_dir"
+
+          make_wrapper() {
+            local out="$1" mode="$2"
+            cat > "$out" <<EOF
+          #!/bin/bash
+          set -eu
           args=()
-          while [ $# -gt 0 ]; do
-            case "$1" in
+          while [ \$# -gt 0 ]; do
+            case "\$1" in
               --target=*|-target=*) shift ;;
               --target|-target) shift 2 ;;
-              *) args+=("$1"); shift ;;
+              *) args+=("\$1"); shift ;;
             esac
           done
-          exec "$RUNNER_TEMP/zig/zig" cc -target "$ZIG_ARCH-musl" "${args[@]}"
+          export ZIG_LOCAL_CACHE_DIR="$cache_dir"
+          export ZIG_GLOBAL_CACHE_DIR="$global_cache_dir"
+          if [ "\${#args[@]}" -gt 0 ]; then
+            exec "$zig_bin" $mode -target "$target_triple" "\${args[@]}"
+          else
+            exec "$zig_bin" $mode -target "$target_triple"
+          fi
           EOF
+            chmod +x "$out"
+          }
 
-          cat > "$RUNNER_TEMP/musl-cxx" <<'EOF'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          args=()
-          while [ $# -gt 0 ]; do
-            case "$1" in
-              --target=*|-target=*) shift ;;
-              --target|-target) shift 2 ;;
-              *) args+=("$1"); shift ;;
-            esac
-          done
-          exec "$RUNNER_TEMP/zig/zig" c++ -target "$ZIG_ARCH-musl" "${args[@]}"
-          EOF
-
-          chmod +x "$RUNNER_TEMP/musl-cc" "$RUNNER_TEMP/musl-cxx"
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          make_wrapper "$RUNNER_TEMP/musl-cc" cc
+          make_wrapper "$RUNNER_TEMP/musl-cxx" c++
 
           echo "=== musl C compiler ==="
           "$RUNNER_TEMP/musl-cc" -dumpmachine
@@ -128,15 +130,18 @@ jobs:
           echo "=== musl C++ compiler ==="
           "$RUNNER_TEMP/musl-cxx" -dumpmachine
 
-          # Smoke-test both compilers with the same flags cc-rs uses.
+          # Smoke-test with the same target flag cc-rs passes, and with a
+          # cleared environment like the one go build gives cgo.
           echo 'int main(void) { return 0; }' > /tmp/musl-test.c
-          "$RUNNER_TEMP/musl-cc" -O3 -fPIC --target=aarch64-unknown-linux-musl \
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" TMPDIR=/tmp \
+            "$RUNNER_TEMP/musl-cc" -O3 -fPIC --target=aarch64-unknown-linux-musl \
             /tmp/musl-test.c -o /tmp/musl-test-c
           file /tmp/musl-test-c
 
           printf '#include <vector>\nint main() { std::vector<int> v; return (int)v.size(); }\n' \
             > /tmp/musl-test.cc
-          "$RUNNER_TEMP/musl-cxx" -O3 -fPIC --target=aarch64-unknown-linux-musl \
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" TMPDIR=/tmp \
+            "$RUNNER_TEMP/musl-cxx" -O3 -fPIC --target=aarch64-unknown-linux-musl \
             /tmp/musl-test.cc -o /tmp/musl-test-cxx
           file /tmp/musl-test-cxx
 
