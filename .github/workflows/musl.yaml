@@ -1,0 +1,45 @@
+name: musl
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux arm64 musl
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build release core (linux-musl)
+        run: |
+          docker run --rm \
+            -v "$PWD":/src -w /src \
+            -e CARGO_TERM_COLOR=always \
+            alpine:3.20 sh -euxc '
+              apk add --no-cache build-base cmake git curl go perl bash
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              . "$HOME/.cargo/env"
+              rustup toolchain install 1.100.0 --profile minimal
+              RUSTUP_TOOLCHAIN=1.100.0 cargo build --release --locked \
+                --target aarch64-unknown-linux-musl -p concord-desktop --features jemalloc
+            '
+
+      - name: Inspect binary
+        run: |
+          file target/aarch64-unknown-linux-musl/release/concord || true
+          ls -lh target/aarch64-unknown-linux-musl/release/concord
+          ldd target/aarch64-unknown-linux-musl/release/concord || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concord-aarch64-unknown-linux-musl
+          path: target/aarch64-unknown-linux-musl/release/concord
+          if-no-files-found: error
