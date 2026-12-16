@@ -1,3 +1,4 @@
+
 name: musl
 
 on:
@@ -11,6 +12,7 @@ jobs:
     name: Linux ${{ matrix.label }} musl
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+
     strategy:
       fail-fast: false
       matrix:
@@ -18,11 +20,14 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             label: arm64
+
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             label: x86_64
+
     env:
       TARGET: ${{ matrix.target }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,80 +43,127 @@ jobs:
       - name: Install build dependencies
         shell: bash
         run: |
+          set -eux
+
           sudo apt-get update
+
           sudo apt-get install -y --no-install-recommends \
-            libclang-dev clang pkg-config make musl-tools
-          libclang=$(find /usr/lib -name 'libclang.so' -o -name 'libclang.so.*' 2>/dev/null | head -n1)
+            libclang-dev \
+            clang \
+            pkg-config \
+            make \
+            musl-tools \
+            binutils \
+            file
+
+          # Locate libclang
+          libclang=$(find /usr/lib \
+            \( -name 'libclang.so' -o -name 'libclang.so.*' \) \
+            2>/dev/null | head -n 1)
+
           test -n "$libclang"
+
           echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
-          sudo ln -sf /usr/bin/musl-gcc /usr/bin/musl-g++
+
+          # Verify native musl compiler
+          echo "=== musl compiler ==="
+          command -v musl-gcc
+          musl-gcc -dumpmachine
+          musl-gcc -v
+
+          # Verify generated binary architecture
+          echo 'int main(void) { return 0; }' > /tmp/musl-test.c
+          musl-gcc /tmp/musl-test.c -o /tmp/musl-test
+          file /tmp/musl-test
 
       - name: Configure musl toolchain
         shell: bash
         run: |
-          CC_BIN=musl-gcc
+          set -eux
+
           tri=${TARGET//-/_}
           upper=$(echo "$TARGET" | tr 'a-z-' 'A-Z_')
+
+          # Configure target-specific C compiler and linker.
+          # Do not override the host compiler globally.
           {
-            echo "CC=$CC_BIN"
-            echo "CXX=musl-g++"
-            echo "CC_$tri=$CC_BIN"
-            echo "CXX_$tri=musl-g++"
-            echo "AR_$tri=ar"
-            echo "CARGO_TARGET_${upper}_LINKER=$CC_BIN"
+            echo "CC_${tri}=musl-gcc"
+            echo "CARGO_TARGET_${upper}_LINKER=musl-gcc"
           } >> "$GITHUB_ENV"
 
+          echo "Target: $TARGET"
+          echo "Compiler: musl-gcc"
+
       - name: Add Rust musl target
-        run: rustup target add "$TARGET"
+        shell: bash
+        run: |
+          set -eux
+          rustup target add "$TARGET"
 
       - name: Build release core (linux-musl)
-        run: cargo build --release --locked --target "$TARGET" -p concord-desktop --features jemalloc
+        shell: bash
+        run: |
+          set -eux
+
+          cargo build \
+            --release \
+            --locked \
+            --target "$TARGET" \
+            -p concord-desktop \
+            --features jemalloc
 
       - name: Inspect binary
+        shell: bash
         run: |
-          file "target/$TARGET/release/concord" || true
-          ls -lh "target/$TARGET/release/concord"
-          ldd "target/$TARGET/release/concord" || true
+          set -eux
+
+          BIN="target/$TARGET/release/concord"
+
+          test -f "$BIN"
+
+          echo "=== Binary information ==="
+          file "$BIN"
+          ls -lh "$BIN"
+
+          echo "=== ELF header ==="
+          readelf -h "$BIN"
+
+          echo "=== ELF program headers ==="
+          readelf -l "$BIN"
+
+          echo "=== Dynamic dependencies ==="
+          readelf -d "$BIN" || true
+
+          # Check whether the binary contains a dynamic interpreter.
+          if readelf -l "$BIN" | grep -q 'INTERP'; then
+            echo "::warning::Binary has a dynamic interpreter."
+          else
+            echo "No dynamic interpreter found."
+          fi
+
+      - name: Prepare build artifacts
+        shell: bash
+        run: |
+          set -eux
+
+          BIN="target/$TARGET/release/concord"
+          mkdir -p dist
+
+          cp "$BIN" "dist/concord-$TARGET"
+
+          cd dist
+
+          sha256sum "concord-$TARGET" > SHA256SUMS
+
+          echo "=== Build artifacts ==="
+          ls -lh
+          cat SHA256SUMS
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: concord-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/concord
+          path: dist/*
           if-no-files-found: error
-
-  publish:
-    name: Publish linux-musl release
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-
-      - name: Rename and checksum
-        run: |
-          set -eu
-          for dir in dist/concord-*; do
-            name=$(basename "$dir")
-            mv "$dir/concord" "dist/$name"
-            rmdir "$dir"
-          done
-          cd dist
-          sha256sum concord-* > SHA256SUMS
-          ls -lh
-
-      - name: Publish to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: musl-latest
-        run: |
-          set -eu
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "linux-musl builds" \
-              --notes "Automated static linux-musl builds (aarch64 and x86_64) from \`$GITHUB_SHA\`."
-          gh release upload "$TAG" dist/concord-* dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          compression-level: 6
+          retention-days: 30
