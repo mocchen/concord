@@ -18,18 +18,11 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             label: arm64
-            zig_arch: aarch64-linux
-            zig_sha: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             label: x86_64
-            zig_arch: x86_64-linux
-            zig_sha: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
     env:
       TARGET: ${{ matrix.target }}
-      ZIG_ARCH: ${{ matrix.zig_arch }}
-      ZIG_SHA: ${{ matrix.zig_sha }}
-      ZIG_VERSION: 0.17.1
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,41 +39,25 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev clang pkg-config make
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev clang pkg-config make musl-tools
           libclang=$(find /usr/lib -name 'libclang.so' -o -name 'libclang.so.*' 2>/dev/null | head -n1)
           test -n "$libclang"
           echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
 
-      - name: Install Zig and musl wrappers
+      - name: Configure musl toolchain
         shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" \
-            "https://ziglang.org/download/$ZIG_VERSION/zig-$ZIG_ARCH-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          cat > "$RUNNER_TEMP/musl-cc" <<EOF
-          #!/bin/sh
-          exec zig cc -target $TARGET "\$@"
-          EOF
-          cat > "$RUNNER_TEMP/musl-cxx" <<EOF
-          #!/bin/sh
-          exec zig c++ -target $TARGET "\$@"
-          EOF
-          chmod +x "$RUNNER_TEMP/musl-cc" "$RUNNER_TEMP/musl-cxx"
-          {
-            echo "$RUNNER_TEMP/zig"
-            echo "$RUNNER_TEMP"
-          } >> "$GITHUB_PATH"
+          CC_BIN=musl-gcc
           tri=${TARGET//-/_}
           upper=$(echo "$TARGET" | tr 'a-z-' 'A-Z_')
           {
-            echo "CC=$RUNNER_TEMP/musl-cc"
-            echo "CXX=$RUNNER_TEMP/musl-cxx"
-            echo "CC_$tri=$RUNNER_TEMP/musl-cc"
-            echo "CXX_$tri=$RUNNER_TEMP/musl-cxx"
+            echo "CC=$CC_BIN"
+            echo "CXX=musl-g++"
+            echo "CC_$tri=$CC_BIN"
+            echo "CXX_$tri=musl-g++"
             echo "AR_$tri=ar"
-            echo "CARGO_TARGET_${upper}_LINKER=$RUNNER_TEMP/musl-cc"
+            echo "CARGO_TARGET_${upper}_LINKER=$CC_BIN"
           } >> "$GITHUB_ENV"
 
       - name: Add Rust musl target
