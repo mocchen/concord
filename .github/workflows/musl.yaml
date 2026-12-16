@@ -111,6 +111,12 @@ jobs:
               # the driver flag and the -Wl form ("unsupported option"), and
               # rustc only retries on "unknown/unrecognized option".
               *fix-cortex-a53-843419*) shift ;;
+              # rustc passes its own musl self-contained crt objects, and Zig
+              # adds its own crt1.o too -> duplicate _start/_start_c.
+              *self-contained*crt*.o) shift ;;
+              # Zig provides the musl libc; rustc's -lc is redundant and can
+              # pull in the wrong one.
+              -lc) shift ;;
               *) args+=("\$1"); shift ;;
             esac
           done
