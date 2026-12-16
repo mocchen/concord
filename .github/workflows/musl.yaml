@@ -107,6 +107,10 @@ jobs:
             case "\$1" in
               --target=*|-target=*) shift ;;
               --target|-target) shift 2 ;;
+              # rustc adds -mfix-cortex-a53-843419 for aarch64; Zig rejects both
+              # the driver flag and the -Wl form ("unsupported option"), and
+              # rustc only retries on "unknown/unrecognized option".
+              *fix-cortex-a53-843419*) shift ;;
               *) args+=("\$1"); shift ;;
             esac
           done
@@ -130,11 +134,12 @@ jobs:
           echo "=== musl C++ compiler ==="
           "$RUNNER_TEMP/musl-cxx" -dumpmachine
 
-          # Smoke-test with the same target flag cc-rs passes, and with a
-          # cleared environment like the one go build gives cgo.
+          # Smoke-test with the same flags rustc passes for aarch64, and with
+          # a cleared environment like the one go build gives cgo.
           echo 'int main(void) { return 0; }' > /tmp/musl-test.c
           env -i HOME="$HOME" PATH="/usr/bin:/bin" TMPDIR=/tmp \
             "$RUNNER_TEMP/musl-cc" -O3 -fPIC --target=aarch64-unknown-linux-musl \
+            -mfix-cortex-a53-843419 -Wl,--fix-cortex-a53-843419 \
             /tmp/musl-test.c -o /tmp/musl-test-c
           file /tmp/musl-test-c
 
@@ -142,7 +147,7 @@ jobs:
             > /tmp/musl-test.cc
           env -i HOME="$HOME" PATH="/usr/bin:/bin" TMPDIR=/tmp \
             "$RUNNER_TEMP/musl-cxx" -O3 -fPIC --target=aarch64-unknown-linux-musl \
-            /tmp/musl-test.cc -o /tmp/musl-test-cxx
+            -mfix-cortex-a53-843419 /tmp/musl-test.cc -o /tmp/musl-test-cxx
           file /tmp/musl-test-cxx
 
       - name: Configure musl toolchain
