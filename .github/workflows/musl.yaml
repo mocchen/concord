@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Package version override (defaults to tag or Cargo.toml workspace version)'
+        description: 'Package version override (empty: <cargo version>.dev<run number>)'
         required: false
         type: string
 
