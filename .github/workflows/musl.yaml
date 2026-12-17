@@ -221,6 +221,7 @@ jobs:
         shell: bash
         env:
           CONCORD_TSNET_REQUIRED: "1"
+          JEMALLOC_SYS_WITH_LG_PAGE: "12"
         run: |
           set -eux
 
