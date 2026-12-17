@@ -290,7 +290,7 @@ jobs:
           retention-days: 30
 
   release:
-    name: Draft GitHub Release
+    name: GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
@@ -305,12 +305,12 @@ jobs:
           pattern: concord-v*-linux-*-musl
           merge-multiple: true
 
-      - name: Create draft release
+      - name: Create release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
           ls -lh
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --notes "Linux musl builds. Unsigned." concord-*
