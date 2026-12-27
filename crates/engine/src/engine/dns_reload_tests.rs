@@ -131,14 +131,17 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
     });
     let engine = Engine::new(EngineConfig {
         sink: sink.clone(),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let old = config("rule", before, "old-way", "old-way");
     let (engine, mixed, home) = running_as(engine, &old).await;
-    let mode = |mode: &str| UpdateRequest {
-        mode: concord_common::TunnelMode::parse(mode),
-        ..UpdateRequest::default()
+    let mode = |mode: &str| -> UpdateRequest {
+        GeneralPatch {
+            mode: concord_common::TunnelMode::parse(mode),
+            ..GeneralPatch::default()
+        }
+        .into()
     };
     engine.update(mode("direct")).await.unwrap();
     assert_eq!(ask(listen, "changed.example").await, Some([10, 0, 0, 1]));
@@ -152,16 +155,28 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
     )
     .unwrap();
     let old_runtime = engine.runtime().unwrap();
-    // The apply installs its runtime and then waits here, before it moves the DNS server.
-    let held = engine.dns_server.lock().await;
+    let (hold, in_force, held) = super::commit_tests::held_once_in_force();
     let taking_over = tokio::spawn({
         let engine = engine.clone();
-        async move { engine.setup(setup_request()).await }
+        async move {
+            let ticket = engine.life_ticket().unwrap();
+            engine
+                .setup(
+                    ticket,
+                    Origin::Host,
+                    setup_request(),
+                    None,
+                    Some(hold),
+                    crate::PeerAdmission::default(),
+                )
+                .await
+        }
     });
-    super::commit_tests::until("the second config's runtime is not in force", || {
-        !Arc::ptr_eq(&engine.runtime().unwrap(), &old_runtime)
-    })
-    .await;
+    tokio::time::timeout(Duration::from_secs(20), in_force)
+        .await
+        .expect("the second config was never in force")
+        .unwrap();
+    assert!(!Arc::ptr_eq(&engine.runtime().unwrap(), &old_runtime));
 
     assert_eq!(ask(listen, "halfway.example").await, Some([10, 0, 0, 1]));
     assert_eq!(*lock(&sink.chains), ["DIRECT", "old-way"]);
@@ -195,7 +210,7 @@ async fn a_question_keeps_the_config_it_arrived_under_until_it_is_answered() {
     let next =
         format!("mixed-port: {mixed}\nmode: direct\nhosts: {{peer.test: 192.0.2.2}}\n{config}");
     std::fs::write(home.path().join("config.yaml"), next).unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     assert!(arrived_under.upgrade().is_some());
     for (resolver, last) in [(&env.resolver, 1), (&session, 2)] {
         let found = resolver
@@ -257,7 +272,7 @@ async fn a_question_that_waits_across_a_new_config_is_routed_by_the_one_it_began
 
     let next = format!("mixed-port: {mixed}\n{}", config("direct", after));
     std::fs::write(home.path().join("config.yaml"), next).unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     assert!(
         began_under.upgrade().is_some(),
         "the question keeps what it is routed with"
@@ -309,7 +324,7 @@ async fn generations() -> Generations {
     });
     let engine = Engine::new(EngineConfig {
         sink: sink.clone(),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let old = config("rule", before, "old-way", "old-way");
@@ -321,7 +336,7 @@ async fn generations() -> Generations {
         format!("mixed-port: {mixed}\n{new}"),
     )
     .unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let new = engine.runtime().unwrap();
     Generations {
         engine,
@@ -500,7 +515,7 @@ async fn a_dns_outbound_stream_follows_reload_and_releases_its_resolver() {
         format!("mixed-port: {mixed}\n{}", config(2)),
     )
     .unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     send_frame(&mut client, "answer.test").await;
     assert_eq!(read_frame(&mut client).await, Some([192, 0, 2, 2]));
     drop(old);

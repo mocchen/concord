@@ -7,9 +7,14 @@ use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
 use concord_test_support::port_to_bind_later;
+use futures_util::StreamExt;
 
 use super::{Control, ControlOptions, Reload};
 use crate::bus::EventBus;
+use crate::stream::{Delivery, EventStream};
+
+mod peer_ports;
+mod route;
 
 fn embedded() -> Arc<Control> {
     control_with(ControlOptions::default())
@@ -19,7 +24,7 @@ fn control_with(options: ControlOptions) -> Arc<Control> {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     Control::new(engine, bus, options)
@@ -35,23 +40,39 @@ async fn init(control: &Control, home: &Path) {
         .unwrap();
 }
 
-/// A config the engine takes and then fails on: the merged profile cannot be saved over a
+/// A config the engine takes and then fails on: what it was accepted as cannot be saved over a
 /// directory.
 fn unsavable(home: &Path) -> ConfigApplyParams {
     let profile = home.join("profile.yaml");
     std::fs::write(&profile, "rules:\n  - MATCH,DIRECT\n").unwrap();
-    let _ = std::fs::remove_file(home.join("config.yaml"));
-    std::fs::create_dir(home.join("config.yaml")).unwrap();
+    std::fs::create_dir(home.join("accepted.json")).unwrap();
     ConfigApplyParams {
-        profile: Some(ProfileRef {
+        source: ApplySource::Whole {
+            sha256: None,
             path: profile.to_str().unwrap().to_string(),
-        }),
-        ..ConfigApplyParams::default()
+            setup: ApplySetup::default(),
+        },
+    }
+}
+
+/// The home's `config.yaml`, applied whole.
+fn whole(home: &Path) -> ConfigApplyParams {
+    whole_with(home, ApplySetup::default())
+}
+
+/// The home's `config.yaml`, applied whole with `setup`.
+fn whole_with(home: &Path, setup: ApplySetup) -> ConfigApplyParams {
+    ConfigApplyParams {
+        source: ApplySource::Whole {
+            sha256: None,
+            path: home.join("config.yaml").to_str().unwrap().to_string(),
+            setup,
+        },
     }
 }
 
 fn shown(control: &Control) -> (EngineState, Option<String>) {
-    let status = control.status.borrow().clone();
+    let status = control.state();
     (status.state, status.kind)
 }
 
@@ -63,17 +84,17 @@ async fn a_config_the_engine_commits_clears_the_failure() {
     control
         .config_apply_as(Origin::Host, unsavable(home.path()))
         .await
-        .expect_err("the merged profile cannot be saved over a directory");
+        .expect_err("what the apply was accepted as cannot be saved over a directory");
     assert_eq!(shown(&control).0, EngineState::Failed);
 
-    std::fs::remove_dir(home.path().join("config.yaml")).unwrap();
+    std::fs::remove_dir(home.path().join("accepted.json")).unwrap();
     std::fs::write(
         home.path().join("config.yaml"),
         "rules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
     control
-        .config_apply_as(Origin::Host, ConfigApplyParams::default())
+        .config_apply_as(Origin::Host, whole(home.path()))
         .await
         .unwrap();
     assert_eq!(
@@ -84,28 +105,73 @@ async fn a_config_the_engine_commits_clears_the_failure() {
     control.shutdown().await;
 }
 
-/// No home a test can pass fails to open, so the failure is published by hand after an init
-/// that reopened the lifetime.
+async fn states(control: &Control) -> EventStream<EngineStatus> {
+    let params = EngineStateParams::default();
+    control.engine_state(params).await.unwrap().events
+}
+
+async fn next_state(states: &mut EventStream<EngineStatus>) -> EngineState {
+    match tokio::time::timeout(Duration::from_secs(10), states.next()).await {
+        Ok(Some(Delivery::Event { data, .. })) => data.state,
+        _ => panic!("no state arrived"),
+    }
+}
+
+/// The home is refused before anything is created: above the root on Unix, no path on Windows.
+async fn fail_init(control: &Control) {
+    let params = CoreInitParams {
+        home: "/../\0".into(),
+        sdk_int: None,
+    };
+    control.core_init(params).await.unwrap_err();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_init_of_a_closed_core_shows_failed() {
+async fn a_shutdown_takes_back_the_failure_of_the_first_init() {
+    let control = embedded();
+    let mut states = states(&control).await;
+    fail_init(&control).await;
+    assert_eq!(next_state(&mut states).await, EngineState::Failed);
+    control.shutdown().await;
+    assert_eq!(next_state(&mut states).await, EngineState::Created);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_init_of_a_closed_core_shows_failed_until_one_succeeds() {
     let home = tempfile::tempdir().unwrap();
     let control = embedded();
-    control.shutdown().await;
-    let before = control.engine.life_ticket().ok();
-    assert_eq!(before, None);
     init(&control, home.path()).await;
+    control.shutdown().await;
+    let mut states = states(&control).await;
+    fail_init(&control).await;
+    assert_eq!(next_state(&mut states).await, EngineState::Failed);
+    init(&control, home.path()).await;
+    assert_eq!(next_state(&mut states).await, EngineState::Initialized);
+    control.shutdown().await;
+}
 
-    let error = concord_proto::ApiError::conflict("created", "the home is not owned");
-    control.publish_init(before, Some(&error));
-    control.refresh_state();
-    assert_eq!(shown(&control).0, EngineState::Failed);
-    control.publish_init(before, None);
-    control.refresh_state();
-    assert_ne!(
-        shown(&control).0,
-        EngineState::Failed,
-        "an init that succeeded left the other's failure shown"
-    );
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_info_shows_a_fault_that_came_up_after_the_apply() {
+    let home = tempfile::tempdir().unwrap();
+    let control = embedded();
+    init(&control, home.path()).await;
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "rules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    control
+        .config_apply_as(Origin::Host, whole(home.path()))
+        .await
+        .unwrap();
+    assert!(control.info().engine.faults.is_empty());
+    control.engine.leave_fault(concord_engine::ServiceFault {
+        service: concord_engine::Service::Mesh,
+        address: String::new(),
+        kind: std::io::ErrorKind::Other,
+        message: "the node did not start".into(),
+    });
+    assert_eq!(control.info().engine.faults.len(), 1);
     control.shutdown().await;
 }
 
@@ -120,7 +186,7 @@ async fn a_patch_the_engine_refuses_leaves_the_log_level() {
     )
     .unwrap();
     control
-        .config_apply_as(Origin::Host, ConfigApplyParams::default())
+        .config_apply_as(Origin::Host, whole(home.path()))
         .await
         .unwrap();
     let level = control.bus.gate().level();
@@ -187,7 +253,7 @@ async fn a_reload_publishes_its_new_secret_before_the_old_fake_ip_saver_writes()
         .reload_profile_as(Origin::Host, Reload::Started)
         .await
         .unwrap();
-    control.engine_start(Empty {}).await.unwrap();
+    control.engine_start(Default::default()).await.unwrap();
     ask_one_name(dns);
     let cache = home.path().join("fake-ip.cache");
     assert!(

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::BytesMut;
+use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxRead, BoxStream, PacketBuf, PacketSession, Tasks};
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -167,20 +168,24 @@ fn put_destination(out: &mut Vec<u8>, dst: &Address) -> io::Result<()> {
         }
         Address::Socket(addr) => {
             out.push(0);
-            match addr.ip() {
-                IpAddr::V4(ip) => {
-                    out.push(0x04);
-                    out.extend_from_slice(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    out.push(0x06);
-                    out.extend_from_slice(&ip.octets());
-                }
-            }
-            out.extend_from_slice(&addr.port().to_be_bytes());
+            put_ip(out, addr.ip(), addr.port());
         }
     }
     Ok(())
+}
+
+fn put_ip(out: &mut Vec<u8>, ip: IpAddr, port: u16) {
+    match ip {
+        IpAddr::V4(ip) => {
+            out.push(0x04);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(0x06);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&port.to_be_bytes());
 }
 
 fn parse_source(packet: &[u8]) -> io::Result<(SocketAddr, &[u8])> {
@@ -220,17 +225,7 @@ fn put_udp_response(out: &mut Vec<u8>, from: &Address, payload: &[u8]) -> io::Re
     let Address::Socket(addr) = from else {
         return Err(invalid_data("snell UDP response address invalid"));
     };
-    match addr.ip().to_canonical() {
-        IpAddr::V4(ip) => {
-            out.push(0x04);
-            out.extend_from_slice(&ip.octets());
-        }
-        IpAddr::V6(ip) => {
-            out.push(0x06);
-            out.extend_from_slice(&ip.octets());
-        }
-    }
-    out.extend_from_slice(&addr.port().to_be_bytes());
+    put_ip(out, addr.ip().to_canonical(), addr.port());
     out.extend_from_slice(payload);
     Ok(())
 }
@@ -260,48 +255,20 @@ fn parse_udp_request(packet: &[u8]) -> io::Result<(Address, &[u8])> {
         };
         return Ok((dst, packet.get(offset + 2..).unwrap_or_default()));
     }
-    let (ip, rest): (IpAddr, &[u8]) = match packet.get(2) {
-        Some(0x04) => {
-            let octets: [u8; 4] = packet
-                .get(3..7)
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| invalid_data("snell invalid UDP IPv4 request"))?;
-            (
-                Ipv4Addr::from(octets).into(),
-                packet.get(7..).unwrap_or_default(),
-            )
-        }
-        Some(0x06) => {
-            let octets: [u8; 16] = packet
-                .get(3..19)
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| invalid_data("snell invalid UDP IPv6 request"))?;
-            (
-                Ipv6Addr::from(octets).to_canonical(),
-                packet.get(19..).unwrap_or_default(),
-            )
-        }
-        _ => return Err(invalid_data("snell invalid UDP address type")),
-    };
-    let port = rest
-        .get(..2)
-        .and_then(|b| <[u8; 2]>::try_from(b).ok())
-        .map(u16::from_be_bytes)
-        .ok_or_else(|| invalid_data("snell invalid UDP IP request"))?;
-    Ok((
-        Address::Socket(SocketAddr::new(ip, port)),
-        rest.get(2..).unwrap_or_default(),
-    ))
+    let (addr, payload) = parse_source(packet.get(2..).unwrap_or_default())?;
+    let dst = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+    Ok((Address::Socket(dst), payload))
 }
 
 impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        self.outbox.poll_enqueue(cx, |writer, frames| {
+        self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
             writer.scratch.clear();
             match self.role {
                 #[cfg(feature = "server")]
@@ -480,6 +447,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter() {
+        let state = Arc::new(Mutex::new(WriteGateState {
+            open: false,
+            fail: false,
+            written: Vec::new(),
+            waker: None,
+            exited: None,
+        }));
+        let session = SnellPackets::new(
+            Box::new(WriteGate(state)),
+            Scheme::V4,
+            b"psk",
+            Sealer::new(Scheme::V4, b"psk"),
+            &crate::testing::test_tasks(),
+        );
+        crate::testing::assert_a_dropped_send_withdraws(&session, &Address::new("1.1.1.1", 53));
+    }
+
+    #[tokio::test]
     async fn snell_udp_outbox_handles_pending_retry_cancel_and_writer_error() {
         let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
         let state = Arc::new(Mutex::new(WriteGateState {
@@ -506,7 +492,7 @@ mod tests {
             // First packet wakes the writer task which blocks at WriteGate; further sends fill MAX_QUEUED.
             loop {
                 let mut pkt = PacketBuf::from_slice(&[tag; 8192]);
-                match session.poll_send(&mut cx, &mut pkt, &dst) {
+                match session.poll_send_with(&mut cx, None, &mut pkt, &dst) {
                     Poll::Ready(Ok(())) => count += 1,
                     Poll::Pending => break count,
                     Poll::Ready(Err(err)) => panic!("unexpected error while filling: {err}"),
@@ -517,13 +503,17 @@ mod tests {
         // (a) Pending retry of the same packet does not duplicate it.
         let mut first = PacketBuf::from_slice(b"probe");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut first, &dst),
+            session.poll_send_with(&mut noop, None, &mut first, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::task::yield_now().await;
         let filler_a = fill_until_pending(b'F');
         let mut pkt_a = PacketBuf::from_slice(b"packet-A");
-        assert!(session.poll_send(&mut noop, &mut pkt_a, &dst).is_pending());
+        assert!(
+            session
+                .poll_send_with(&mut noop, None, &mut pkt_a, &dst)
+                .is_pending()
+        );
 
         {
             let mut g = lock(&state);
@@ -532,7 +522,7 @@ mod tests {
                 w.wake();
             }
         }
-        poll_fn(|cx| session.poll_send(cx, &mut pkt_a, &dst))
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt_a, &dst))
             .await
             .unwrap();
         // Wait until writer drains pkt_a as well.
@@ -554,7 +544,7 @@ mod tests {
         lock(&state).open = false;
         let mut gate_pkt = PacketBuf::from_slice(b"gate-B");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut gate_pkt, &dst),
+            session.poll_send_with(&mut noop, None, &mut gate_pkt, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::task::yield_now().await;
@@ -563,13 +553,17 @@ mod tests {
         let mut dropped_a = PacketBuf::from_slice(b"dropped-A");
         assert!(
             session
-                .poll_send(&mut noop, &mut dropped_a, &dst)
+                .poll_send_with(&mut noop, None, &mut dropped_a, &dst)
                 .is_pending()
         );
         drop(dropped_a);
 
         let mut pkt_b = PacketBuf::from_slice(b"packet-B");
-        assert!(session.poll_send(&mut noop, &mut pkt_b, &dst).is_pending());
+        assert!(
+            session
+                .poll_send_with(&mut noop, None, &mut pkt_b, &dst)
+                .is_pending()
+        );
 
         {
             let mut g = lock(&state);
@@ -578,7 +572,7 @@ mod tests {
                 w.wake();
             }
         }
-        poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst))
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt_b, &dst))
             .await
             .unwrap();
         let expected_total = (1 + filler_a + 1) + (1 + filler_b + 1);
@@ -601,7 +595,7 @@ mod tests {
         lock(&state).fail = true;
         let mut trigger = PacketBuf::from_slice(b"trigger-err");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut trigger, &dst),
+            session.poll_send_with(&mut noop, None, &mut trigger, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::time::timeout(Duration::from_secs(2), exited_rx)
@@ -609,7 +603,7 @@ mod tests {
             .expect("writer task did not exit after error")
             .expect("writer exit signal dropped");
         let mut probe = PacketBuf::from_slice(b"after-err");
-        let err = match session.poll_send(&mut noop, &mut probe, &dst) {
+        let err = match session.poll_send_with(&mut noop, None, &mut probe, &dst) {
             Poll::Ready(Err(err)) => err,
             other => {
                 panic!("first send after writer error must return original error, got {other:?}")
@@ -669,7 +663,7 @@ mod tests {
             );
             let mut pkt = PacketBuf::from_slice(b"dns-query");
             let dst = Address::new("1.1.1.1", 53);
-            poll_fn(|cx| session.poll_send(cx, &mut pkt, &dst))
+            poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt, &dst))
                 .await
                 .unwrap();
 

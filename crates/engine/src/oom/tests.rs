@@ -138,18 +138,9 @@ struct SpyFactory(Arc<AtomicUsize>);
 
 impl NodeFactory for SpyFactory {
     fn builtin(&self, which: Builtin) -> Arc<dyn Outbound> {
-        let name = match which {
-            Builtin::Direct => "DIRECT",
-            Builtin::Reject => "REJECT",
-            Builtin::RejectReply(name) => name,
-            Builtin::RejectDrop => "REJECT-DROP",
-            Builtin::Compatible => "COMPATIBLE",
-            Builtin::Pass => "PASS",
-            Builtin::PassRule => "PASS-RULE",
-        };
         Arc::new(SpyOutbound {
             info: OutboundInfo {
-                name: Arc::from(name),
+                name: Arc::from(which.name()),
                 kind: OutboundKind::Direct,
                 addr: Arc::from(""),
                 udp: false,
@@ -170,7 +161,7 @@ impl NodeFactory for SpyFactory {
     fn build_map(
         &self,
         _: &serde_json::Map<String, serde_json::Value>,
-        _: &mut dyn FnMut(&concord_config::proxy::ProxyDef),
+        _: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
     ) -> Result<Built, String> {
         Err("unused".into())
     }
@@ -190,7 +181,7 @@ impl EngineFixture {
     async fn new_async() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(EngineConfig {
-            android: false,
+            host: crate::HostProfile::native(),
             platform: Arc::new(concord_platform::NativePlatform::default()) as Arc<dyn Platform>,
             sink: Arc::new(QuietSink) as Arc<dyn EventSink>,
         });
@@ -201,15 +192,15 @@ impl EngineFixture {
         Self { dir, engine }
     }
 
-    fn watchdog(&self, source: Arc<dyn MemorySource>) -> (MemoryWatchdog, TaskTracker) {
+    fn watchdog(&self, source: Arc<dyn MemorySource>) -> (Memory, TaskTracker) {
         let tracker = TaskTracker::new();
         let host = EngineWatchdogHost {
             table: self.engine.table.clone(),
-            tunnel: self.engine.shared.tunnel.clone(),
-            pressure: self.engine.pressure.clone(),
+            tunnel: self.engine.env.tunnel.clone(),
+            pressure: self.engine.memory.pressure().clone(),
             tasks: Tasks::current(tracker.clone(), CancellationToken::new()),
         };
-        (MemoryWatchdog::new(host, source), tracker)
+        (Memory::new(host, source), tracker)
     }
 
     fn write_yaml(&self, yaml: &str) {
@@ -219,7 +210,7 @@ impl EngineFixture {
     async fn setup_yaml(&self, yaml: &str, options: CoreOptions) {
         self.write_yaml(yaml);
         self.engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: crate::ProfileSource::Working,
                 selected: Default::default(),
                 options,
@@ -277,23 +268,24 @@ impl EngineFixture {
     }
 
     fn install_spy_outbounds(&self) -> Arc<AtomicUsize> {
-        let runtime = self.engine.shared.tunnel.runtime().unwrap();
+        let runtime = self.engine.env.tunnel.runtime().unwrap();
         let resets = Arc::new(AtomicUsize::new(0));
         let mut profile = concord_config::Profile::rejected_empty();
         let base_env = runtime.outbounds.env();
         let deps = GroupDeps {
             selections: Arc::default(),
             env: Arc::new(move |_| (*base_env).clone()),
-            fetcher: self.engine.shared.fetcher.clone(),
-            events: self.engine.shared.events.clone(),
+            fetcher: self.engine.resources.fetcher().clone(),
+            events: self.engine.env.events.clone(),
             route: Arc::new(NoopRoute),
-            options: self.engine.shared.options.clone(),
+            options: self.engine.env.options.clone(),
             default_url: Default::default(),
             home: self.engine.home().unwrap(),
             trust: concord_tls::TrustStore::new(&[], Vec::new()),
             tasks: self.engine.own.clone(),
             factory: Arc::new(SpyFactory(resets.clone())),
             extra_builtins: Vec::new(),
+            etag_support: true,
         };
         let spy_outbounds = Outbounds::build(&mut profile, deps).unwrap();
         let compile_env = concord_rules::CompileEnv::new(runtime.geo.clone(), Arc::default());
@@ -307,10 +299,11 @@ impl EngineFixture {
             geo: runtime.geo.clone(),
             platform: runtime.platform.clone(),
             scripts: runtime.scripts.clone(),
-            upstreams: self.engine.shared.tunnel.dns_upstreams(),
+            upstreams: self.engine.env.tunnel.dns_upstreams(),
             live: concord_tunnel::LiveOptions::default(),
+            refuse_all: false,
         });
-        self.engine.shared.tunnel.install(spy_runtime);
+        self.engine.env.tunnel.install(spy_runtime);
         resets
     }
 }

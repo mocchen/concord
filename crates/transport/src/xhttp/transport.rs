@@ -19,7 +19,7 @@ use super::request::Built;
 use super::{BoxRead, BoxWrite};
 use crate::DialFn;
 use crate::h2io::{
-    ClientSlot, H2Reader, H2Writer, Incoming, StreamGuard, client_builder, h2_io_error,
+    ClientSlot, H2Reader, H2Writer, Incoming, StreamGuard, client_builder_with, h2_io_error,
 };
 use crate::http1::invalid;
 
@@ -33,6 +33,8 @@ pub(crate) struct H2Transport {
     dial: DialFn,
     tasks: Tasks,
     keep_alive: Option<Duration>,
+    windows: Option<concord_common::H2WindowLimit>,
+    stream_window: u32,
     slot: ClientSlot,
 }
 
@@ -41,7 +43,7 @@ impl H2Transport {
         self.slot
             .ready_sender_for(
                 &self.dial,
-                &client_builder(),
+                &client_builder_with(self.stream_window, self.windows),
                 &self.tasks,
                 self.keep_alive,
                 scope,
@@ -127,8 +129,16 @@ impl Transport {
     pub fn h3(dial: QuicDialFn, tasks: Tasks) -> Arc<Self> {
         Arc::new(Self::H3(H3Transport::new(dial, tasks)))
     }
+
     /// `period` is `h-keep-alive-period`: 0 keeps Chrome's 45 s, negative turns pings off.
-    pub fn new(http1: bool, dial: DialFn, period: i64, tasks: Tasks) -> Arc<Transport> {
+    pub fn within(
+        http1: bool,
+        dial: DialFn,
+        period: i64,
+        tasks: Tasks,
+        windows: Option<concord_common::H2WindowLimit>,
+        stream_window: u32,
+    ) -> Arc<Transport> {
         if http1 {
             return Arc::new(Transport::H1(H1Transport::new(dial)));
         }
@@ -141,7 +151,9 @@ impl Transport {
             dial,
             tasks,
             keep_alive,
-            slot: ClientSlot::new(),
+            windows,
+            stream_window,
+            slot: ClientSlot::default(),
         }))
     }
 
@@ -182,12 +194,20 @@ impl Transport {
         }
     }
 
-    fn close(&self) {
-        if let Transport::H3(t) = self {
-            t.close();
+    /// Takes the connection out of use. One over HTTP/2 may still carry streams, which go on.
+    fn retire(&self) {
+        match self {
+            Transport::H2(t) => t.slot.retire(),
+            Transport::H3(t) => t.close(),
+            Transport::H1(_) => {}
         }
-        if let Transport::H2(t) = self {
-            t.slot.close();
+    }
+
+    fn reset(&self) {
+        match self {
+            Transport::H2(t) => t.slot.reset(),
+            Transport::H3(t) => t.close(),
+            Transport::H1(_) => {}
         }
     }
 
@@ -224,10 +244,15 @@ struct Entry {
 }
 
 impl Entry {
-    fn close(&self) {
+    fn retire(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
-            self.transport.close();
+            self.transport.retire();
         }
+    }
+
+    fn reset(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.transport.reset();
     }
 
     /// Takes no new lease; the ones already out go on.
@@ -242,12 +267,9 @@ impl Entry {
     }
 
     fn release(&self) {
-        let remaining = self.open_usage.fetch_sub(1, Ordering::SeqCst) - 1;
-        if remaining < 0 {
-            self.open_usage.store(0, Ordering::SeqCst);
-        }
-        if remaining <= 0 && (self.spent() || self.expired(Instant::now())) {
-            self.close();
+        let last = self.open_usage.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last && (self.spent() || self.expired(Instant::now())) {
+            self.retire();
         }
     }
 }
@@ -320,9 +342,9 @@ impl ReuseManager {
         })
     }
 
-    pub fn close(&self) {
+    pub fn reset(&self) {
         for entry in lock(&self.entries).drain(..) {
-            entry.close();
+            entry.reset();
         }
     }
 
@@ -337,19 +359,20 @@ impl ReuseManager {
             if entry.transport.is_dead()
                 || (idle && (entry.left_requests.load(Ordering::SeqCst) <= 0 || entry.expired(now)))
             {
-                entry.close();
+                entry.retire();
                 return false;
             }
             true
         });
     }
 
-    fn pick(&self, entries: &[Arc<Entry>], need: usize) -> Option<Arc<Entry>> {
+    fn pick(&self, entries: &[Arc<Entry>], need: usize, now: Instant) -> Option<Arc<Entry>> {
         let mut best: Option<&Arc<Entry>> = None;
         for entry in entries {
             if entry.closed.load(Ordering::SeqCst)
                 || entry.transport.is_dead()
                 || entry.spent()
+                || entry.expired(now)
                 || (self.max_concurrency > 0
                     && usize::try_from(entry.open_usage.load(Ordering::SeqCst))
                         .is_ok_and(|n| n >= self.max_concurrency))
@@ -375,7 +398,7 @@ impl ReuseManager {
         let picked = if should_create {
             None
         } else {
-            self.pick(&entries, need)
+            self.pick(&entries, need, now)
         };
         let reused = picked.is_some();
         let entry = picked.unwrap_or_else(|| {
@@ -430,11 +453,13 @@ mod tests {
         let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
         let maker: Maker = Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
-            Transport::new(
+            Transport::within(
                 false,
                 dial.clone(),
                 0,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
+                0,
             )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), made)
@@ -516,11 +541,13 @@ mod tests {
             })
         });
         let maker: Maker = Arc::new(move || {
-            Transport::new(
+            Transport::within(
                 false,
                 dial.clone(),
                 0,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
+                0,
             )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), ends)
@@ -599,8 +626,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expired_transport_still_on_loan_takes_another_lease() {
-        let (manager, _) = manager(XhttpReuse::default());
+    async fn an_expired_transport_still_on_loan_is_passed_over() {
+        let (manager, made) = manager(XhttpReuse::default());
         let expired = Arc::new(Entry {
             open_usage: AtomicI32::new(1),
             unreusable_at: Instant::now().checked_sub(Duration::from_secs(1)),
@@ -608,18 +635,22 @@ mod tests {
         });
         lock(&manager.entries).push(expired.clone());
         let lease = manager.lease(1);
-        assert!(Arc::ptr_eq(&lease.shared(), &expired.transport));
+        assert!(!Arc::ptr_eq(&lease.shared(), &expired.transport));
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        assert!(!expired.closed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
     async fn invalid_reuse_settings_are_rejected() {
         let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
         let maker: Maker = Arc::new(move || {
-            Transport::new(
+            Transport::within(
                 false,
                 dial.clone(),
                 0,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
+                0,
             )
         });
         let bad = XhttpReuse {
@@ -629,11 +660,10 @@ mod tests {
         assert!(ReuseManager::new(&bad, maker).is_err());
     }
 
-    #[tokio::test]
-    async fn h2_reuse_opens_another_transport_at_peer_stream_limit() {
-        use tokio::io::{AsyncWriteExt, duplex};
+    /// Transports to servers that echo each request and take two at once.
+    fn echoing(connections: Arc<AtomicUsize>) -> ReuseManager {
+        use tokio::io::duplex;
 
-        let connections = Arc::new(AtomicUsize::new(0));
         let dial: DialFn = {
             let connections = connections.clone();
             Arc::new(move || {
@@ -672,20 +702,56 @@ mod tests {
             })
         };
         let maker: Maker = Arc::new(move || {
-            Transport::new(
+            Transport::within(
                 false,
                 dial.clone(),
                 0,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
+                0,
             )
         });
-        let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
-        let req = Built::test_new(
+        ReuseManager::new(&XhttpReuse::default(), maker).unwrap()
+    }
+
+    fn upload() -> Built {
+        Built::test_new(
             "POST",
             "example.com",
             "/x",
             crate::http1::HeaderMap::default(),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn a_reset_ends_the_streams_of_shared_connections() {
+        use tokio::io::AsyncWriteExt;
+
+        let manager = echoing(Arc::default());
+        let lease = manager.lease(1);
+        let (mut write, answer) = lease
+            .stream(&upload(), &crate::DialScope::default())
+            .await
+            .unwrap();
+        write.write_all(b"x").await.unwrap();
+        let (_, mut read) = answer.await.unwrap();
+        let mut back = [0u8; 1];
+        read.read_exact(&mut back).await.unwrap();
+        manager.reset();
+        let end = tokio::time::timeout(Duration::from_secs(5), read.read(&mut back)).await;
+        assert!(!matches!(
+            end.expect("the stream outlived the reset"),
+            Ok(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn h2_reuse_opens_another_transport_at_peer_stream_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let manager = echoing(connections.clone());
+        let req = upload();
         let mut held = Vec::new();
         for idx in 0..3u8 {
             let (lease, wr, rd) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -758,11 +824,13 @@ mod tests {
             })
         };
         let maker: Maker = Arc::new(move || {
-            Transport::new(
+            Transport::within(
                 false,
                 dial.clone(),
                 0,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
+                0,
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
@@ -880,11 +948,13 @@ mod tests {
             })
         };
         let maker: Maker = Arc::new(move || {
-            Transport::new(
+            Transport::within(
                 false,
                 dial.clone(),
                 0,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
+                0,
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
@@ -1003,11 +1073,13 @@ mod tests {
             })
         };
         let maker: Maker = Arc::new(move || {
-            Transport::new(
+            Transport::within(
                 false,
                 dial.clone(),
                 0,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
+                0,
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();

@@ -128,15 +128,6 @@ impl Tasks {
         self.handle.spawn(self.tracked(self.until_stopped(task)))
     }
 
-    /// A teardown nothing waits for, started on the owner's runtime even from a `Drop` off it.
-    /// Ends when the owner stops, like `spawn`.
-    pub fn spawn_detached<F>(&self, task: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        drop(self.spawn(task));
-    }
-
     /// Runs `task` to its end even after the owner stops, on the owner's runtime. Only for a
     /// task something else bounds: a QUIC connection draining after its close, a device that
     /// aborts and joins its own tasks, a flow the connection table closes.
@@ -248,11 +239,6 @@ impl<F: Future> Future for UntilCancelled<'_, F> {
     }
 }
 
-/// Whether this thread is in a runtime, for code that may not wait and must not start one.
-pub fn in_runtime() -> bool {
-    Handle::try_current().is_ok()
-}
-
 /// The worker threads of the runtime this thread is in, if it is in one.
 pub fn runtime_workers() -> Option<usize> {
     Handle::try_current()
@@ -290,12 +276,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_ends_spawned_and_detached_tasks_but_not_one_run_to_its_end() {
+    async fn stopping_ends_spawned_tasks_but_not_one_run_to_its_end() {
         let (tasks, tracker, stop) = tasks();
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
         let ended = Arc::new(AtomicBool::new(false));
         tasks.spawn(std::future::pending());
-        tasks.spawn_detached(std::future::pending());
         tasks.spawn_to_end({
             let ended = ended.clone();
             async move {
@@ -303,7 +288,7 @@ mod tests {
                 ended.store(true, Ordering::SeqCst);
             }
         });
-        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.len(), 2);
         stop.cancel();
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;

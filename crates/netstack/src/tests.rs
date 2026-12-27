@@ -1448,7 +1448,7 @@ async fn a_newer_syn_in_time_wait_respects_a_reassigned_owner() {
     .await;
     let _client = closed.await.unwrap();
     link.step();
-    assert!(link.client.is_bound(client_addr, server_addr), "TIME_WAIT");
+    assert!(link.client.owns(client_addr, server_addr), "TIME_WAIT");
 
     let fin = link
         .delivered
@@ -1488,7 +1488,7 @@ async fn a_newer_syn_in_time_wait_respects_a_reassigned_owner() {
         });
     assert_eq!(result, TcpInput::Refused);
     assert_eq!(link.client.len(), 0);
-    assert!(!link.client.is_bound(client_addr, server_addr));
+    assert!(!link.client.owns(client_addr, server_addr));
     link.client.poll(&mut link.to_server);
     assert_eq!(
         link.to_server.packets.len(),
@@ -1841,4 +1841,25 @@ async fn shutdown_resets_every_connection_but_one_in_time_wait() {
         link.deliver(false, &packet);
     }
     assert!(link.client.is_empty(), "every peer took its reset");
+}
+
+#[tokio::test]
+async fn a_connection_never_offers_more_than_its_receive_ceiling() {
+    let ceilings = crate::TcpBufferCeilings {
+        receive: std::num::NonZeroU32::new(32 << 10).unwrap(),
+        send: std::num::NonZeroU32::new(32 << 10).unwrap(),
+    };
+    let mut stack = TcpStack::new(StackConfig {
+        tcp: crate::TcpConfig::default().within(Some(ceilings)),
+        ..StackConfig::default()
+    });
+    let (local, remote) = addrs();
+    let _stream = stack.connect(local, remote, Congestion::Cubic).unwrap();
+    let mut out = Wire::default();
+    stack.poll(&mut out);
+    let Ok(Parsed::Packet(view)) = parse_packet(&out.packets[0]) else {
+        panic!("stack emitted a bad packet");
+    };
+    let syn = parse_tcp(view.l4).unwrap();
+    assert_eq!(syn.window, 32 << 10);
 }

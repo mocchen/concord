@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, InterceptFlow, Offer, Route, RouteDecision, RoutePlan, RuleLabel,
-    Upstream, UpstreamDialer, UpstreamRequest,
+    ConnTag, DialFailure, FlowName, InterceptFlow, Offer, Route, RouteDecision, RoutePlan,
+    RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network, Tasks};
 use concord_mitm::{Mitm, MitmEnv, PrepareTarget, RawConfig, UtcClock};
@@ -151,11 +151,12 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
     let home = tempfile::tempdir().unwrap();
     let tasks = Tasks::current(Default::default(), Default::default());
     let mitm = Mitm::new(MitmEnv {
+        ceilings: None,
+        memory: None,
         home: Arc::new(HomeDir::new(home.path())),
         trust: TrustStore::new(&[], Vec::new()),
         dialer: Arc::new(Origin(response.into())),
         clock: Arc::new(UtcClock),
-        runtime: None,
         events: Arc::new(concord_common::NullSink),
         tasks: tasks.clone(),
     });
@@ -167,8 +168,14 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
         .extend(rules.as_object().unwrap().clone());
     let raw: RawConfig = serde_json::from_value(section).unwrap();
     let def = concord_config::mitm::MitmDef::read(&raw);
-    let limits = concord_mitm::resolve_limits(def.limits).unwrap();
-    let target = PrepareTarget::from_def(def, limits, mitm.current_trust(), Default::default());
+    let limits = concord_mitm::resolve_limits(def.limits, None).unwrap().0;
+    let target = PrepareTarget::from_def(
+        def,
+        limits,
+        mitm.current_trust(),
+        Default::default(),
+        Default::default(),
+    );
     let prepared = mitm.prepare(target, &tasks).await.unwrap();
     assert_eq!(
         mitm.commit(prepared, tasks).all_errors,
@@ -184,11 +191,10 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
             src: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000),
             dst: dst.clone(),
         },
-        host: match &dst {
-            Address::Domain(name, _) => Some(name.clone()),
-            Address::Socket(_) => None,
+        name: match &dst {
+            Address::Domain(name, _) => FlowName::Given(name.clone()),
+            Address::Socket(_) => FlowName::Unnamed,
         },
-        sniffed: false,
         dst_ip: None,
         port: 80,
         timing: ConnTiming::start(),

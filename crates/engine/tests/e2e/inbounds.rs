@@ -110,7 +110,7 @@ async fn an_android_engine_leaves_ports_below_1024_closed_without_a_fault() {
         tempfile::tempdir().unwrap(),
         |config| {
             Engine::new(EngineConfig {
-                android: true,
+                host: concord_engine::HostProfile::android(),
                 ..config
             })
         },
@@ -319,6 +319,33 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
         format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, flow: xtls-rprx-vision, tls: true, skip-cert-verify: true, udp: true}}"),
         Some("erin"),
     ));
+    for (version, network, quic) in [
+        (1, "tcp", false),
+        (2, "tcp", false),
+        (1, "udp", true),
+        (2, "tcp, udp", true),
+    ] {
+        cases.push((
+            format!(
+                "{{name: in, type: naive, listen: 127.0.0.1, port: {port}, network: [{network}], users: [{{username: alice, password: secret}}], certificate: {:?}, private-key: {:?}}}",
+                made.cert.pem(),
+                made.signing_key.serialize_pem()
+            ),
+            format!("{{name: out, type: naive, server: 127.0.0.1, port: {port}, username: alice, password: secret, sni: localhost, skip-cert-verify: true, udp-over-tcp: true, udp-over-tcp-version: {version}, quic: {quic}}}"),
+            Some("alice"),
+        ));
+    }
+    for (network, quic) in [("tcp", false), ("udp", true)] {
+        cases.push((
+            format!(
+                "{{name: in, type: trusttunnel, listen: 127.0.0.1, port: {port}, network: [{network}], users: [{{username: alice, password: secret}}], certificate: {:?}, private-key: {:?}}}",
+                made.cert.pem(),
+                made.signing_key.serialize_pem()
+            ),
+            format!("{{name: out, type: trusttunnel, server: 127.0.0.1, port: {port}, username: alice, password: secret, sni: localhost, skip-cert-verify: true, udp: true, quic: {quic}, health-check: true}}"),
+            Some("alice"),
+        ));
+    }
     for method in ["AEAD_AES_128_GCM", "AES-256-GCM", "CHACHA20"] {
         cases.push((
             format!(
@@ -467,7 +494,7 @@ async fn a_shadow_tls_handshake_that_comes_back_to_its_listener_goes_no_further(
     rig.engine.shutdown().await;
 }
 
-fn client_hello(sni: &str) -> Vec<u8> {
+pub(super) fn client_hello(sni: &str) -> Vec<u8> {
     let name = sni.as_bytes();
     let u16_of = |n: usize| u16::try_from(n).unwrap().to_be_bytes();
     let mut extension = vec![0, 0];
@@ -499,9 +526,20 @@ async fn serves_a_concord_client(
     tcp: std::net::SocketAddr,
     udp: std::net::SocketAddr,
 ) {
+    serves_in_a_profile("", listener, client, users, tcp, udp).await;
+}
+
+async fn serves_in_a_profile(
+    head: &str,
+    listener: &str,
+    client: &str,
+    users: [Option<&str>; 2],
+    tcp: std::net::SocketAddr,
+    udp: std::net::SocketAddr,
+) {
     let rig = Rig::new();
     rig.apply(&format!(
-        "proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+        "{head}proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
     ))
     .await
     .unwrap_or_else(|err| panic!("{listener}: {err:?}"));
@@ -529,6 +567,43 @@ async fn serves_a_concord_client(
         }),
         "{listener}: wrong user"
     );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_udp_flow_ends_with_the_stream_that_carried_it_and_no_other_does() {
+    let udp = udp_echo().await;
+    let port = port_to_bind_later();
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "proxies:\n  - {{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true}}\nlisteners:\n  - {{name: in, type: vless, listen: 127.0.0.1, port: {port}, allow-insecure: true, users: [{{username: u, uuid: {UUID}}}]}}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let served = || {
+        let records = rig.engine.connections();
+        let served = records
+            .iter()
+            .filter(|record| &*record.meta.inbound.name == "in");
+        served.count()
+    };
+    let (ending, staying) = (associate(rig.mixed).await, associate(rig.mixed).await);
+    for client in [&ending, &staying] {
+        assert!(client.echoes(udp).await, "no echo\n{}", flows(&rig));
+    }
+    assert_eq!(served(), 2);
+
+    drop(ending);
+    timeout(Duration::from_secs(5), async {
+        while served() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ended stream's UDP flow stayed open");
+    assert!(staying.echoes(udp).await, "the other stream's flow ended");
+    assert_eq!(served(), 1);
     rig.engine.shutdown().await;
 }
 
@@ -561,6 +636,29 @@ async fn a_quic_listener_whose_obfuscation_changes_serves_the_new_key_after_a_re
     })
     .await
     .expect("the reloaded listener serves the new key");
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_memory_release_leaves_a_pooled_stream_in_use_open() {
+    let tcp = tcp_echo().await;
+    let (listener, client, _) = protocol_cases(port_to_bind_later())
+        .into_iter()
+        .find(|(listener, ..)| listener.contains("type: anytls"))
+        .unwrap();
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let mut stream = echoed(&rig, tcp)
+        .await
+        .unwrap_or_else(|err| panic!("before the release: {err}\n{}", flows(&rig)));
+
+    rig.engine.release_memory();
+    round_trip(&mut stream).await;
     rig.engine.shutdown().await;
 }
 
@@ -1563,10 +1661,12 @@ async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
             [Some("alice"); 2],
         ),
     ];
+    // A retry list is taken only from a server verified for the public name, skip or not.
+    let trust = format!("tls:\n  custom-certifactes: [{cert_pem:?}]\n");
     for (listener, client, users) in cases {
         timeout(
             Duration::from_secs(30),
-            serves_a_concord_client(&listener, &client, users, tcp, udp),
+            serves_in_a_profile(&trust, &listener, &client, users, tcp, udp),
         )
         .await
         .unwrap_or_else(|_| panic!("{listener}: timed out"));

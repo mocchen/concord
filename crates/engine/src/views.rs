@@ -1,10 +1,13 @@
 use std::sync::{Arc, Weak};
+use std::time::SystemTime;
 
 pub use concord_common::{GeneralView, TunView};
 pub use concord_config::Warning as WarningView;
 use concord_config::tun::TunConfig;
 use concord_config::{Level, Platform, Profile};
 use concord_group::Outbounds;
+pub use concord_group::{SubscriptionInfo, VehicleType};
+use concord_rules::{Behavior, Format};
 use concord_tun::{Congestion, TunDevice};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,6 +52,7 @@ pub struct Features {
     pub mitm: bool,
     pub ech: bool,
     pub system_stack: bool,
+    pub checks_profile_sha256: bool,
 }
 
 /// `seq` is the change this select made, or the last change when it made none.
@@ -86,26 +90,26 @@ pub struct RuleSetInfo {
 #[derive(Clone, Debug)]
 pub struct ProviderView {
     pub name: String,
-    pub kind: &'static str,
-    pub vehicle_type: &'static str,
+    pub vehicle: VehicleType,
     pub count: usize,
     pub path: String,
-    pub update_at: String,
-    pub subscription_info: Option<SubscriptionInfo>,
-    /// Proxy providers: the health check's URL and expected statuses.
-    pub test_url: String,
-    pub expected_status: String,
-    /// Rule providers: `domain`, `ipcidr` or `classical`, and `yaml`, `text` or `mrs`.
-    pub behavior: &'static str,
-    pub format: &'static str,
+    pub updated_at: Option<SystemTime>,
+    pub holds: ProviderHolds,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SubscriptionInfo {
-    pub upload: i64,
-    pub download: i64,
-    pub total: i64,
-    pub expire: i64,
+#[derive(Clone, Debug)]
+pub enum ProviderHolds {
+    Proxies {
+        subscription: Option<SubscriptionInfo>,
+        /// The health check's, empty for none.
+        test_url: String,
+        expected_status: String,
+    },
+    /// Unknown until the set has loaded, unless its definition says.
+    Rules {
+        behavior: Option<Behavior>,
+        format: Option<Format>,
+    },
 }
 
 /// A config's warnings: those its load settled, then those of the nodes its proxy providers hold
@@ -143,8 +147,7 @@ pub(crate) fn warning_views(profile: &Profile) -> Vec<WarningView> {
 
 fn settled_warnings(profile: &Profile) -> Vec<WarningView> {
     let mut warnings = profile.report.read_without_provider_nodes(profile.platform);
-    let android = profile.platform == Platform::Android;
-    warnings.extend(tun_congestion_note(&profile.tun, android));
+    warnings.extend(tun_congestion_note(&profile.tun, profile.platform));
     warnings.extend(tun_offload_note(&profile.tun, TunDevice::OFFLOADS));
     warnings
 }
@@ -159,10 +162,10 @@ pub(crate) fn log_warnings(warnings: &[WarningView]) {
     }
 }
 
-/// Android takes the congestion control from the host's VPN options, not the profile.
-fn tun_congestion_note(tun: &TunConfig, android: bool) -> Option<WarningView> {
+/// A host-owned TUN takes the congestion control from the host's VPN options, not the profile.
+fn tun_congestion_note(tun: &TunConfig, platform: Platform) -> Option<WarningView> {
     let name = &tun.congestion_controller;
-    if !tun.enable || android || Congestion::parse(name).1 {
+    if !tun.enable || platform.host_owns_tun() || Congestion::parse(name).1 {
         return None;
     }
     Some(WarningView::info(
@@ -184,6 +187,7 @@ fn tun_offload_note(tun: &TunConfig, offloads: bool) -> Option<WarningView> {
     })
 }
 
+/// Clears the keys only a host sets on a core it drives, which its file or saved apply may hold.
 pub(crate) fn host_owns_controller(
     general: &mut concord_config::general::General,
     warnings: &mut Vec<WarningView>,
@@ -199,6 +203,14 @@ pub(crate) fn host_owns_controller(
             "external-controller-cors",
             std::mem::take(&mut general.external_controller_cors)
                 != concord_config::general::ControllerCors::default(),
+        ),
+        (
+            "external-ui",
+            !std::mem::take(&mut general.external_ui).is_empty(),
+        ),
+        (
+            "external-ui-name",
+            !std::mem::take(&mut general.external_ui_name).is_empty(),
         ),
     ];
     for (key, _) in written.into_iter().filter(|(_, written)| *written) {
@@ -218,19 +230,24 @@ mod tests {
             congestion_controller: "bbr3".into(),
             ..TunConfig::default()
         };
-        let warning = tun_congestion_note(&tun, false).unwrap();
+        let warning = tun_congestion_note(&tun, Platform::Linux).unwrap();
         assert_eq!(
             (warning.level(), warning.code(), warning.path()),
             (Level::Info, "not_applied", "tun.congestion-controller")
         );
-        assert!(tun_congestion_note(&tun, true).is_none());
+        for platform in [Platform::Android, Platform::Ios, Platform::Ohos] {
+            assert!(tun_congestion_note(&tun, platform).is_none());
+        }
         for name in ["", "cubic", "Reno", "bbr"] {
             tun.congestion_controller = name.into();
-            assert!(tun_congestion_note(&tun, false).is_none(), "{name}");
+            assert!(
+                tun_congestion_note(&tun, Platform::Linux).is_none(),
+                "{name}"
+            );
         }
         tun.congestion_controller = "bbr3".into();
         tun.enable = false;
-        assert!(tun_congestion_note(&tun, false).is_none());
+        assert!(tun_congestion_note(&tun, Platform::Linux).is_none());
     }
 
     #[test]
@@ -247,6 +264,27 @@ mod tests {
             .collect();
         assert_eq!(noted, [(Level::Info, "host_owned_key", "secret")]);
         assert!(general.secret.is_empty());
+    }
+
+    #[test]
+    fn each_external_ui_key_of_a_profile_is_cleared_for_a_host() {
+        use concord_config::general::General;
+        let dir = General {
+            external_ui: "ui".into(),
+            ..Default::default()
+        };
+        let name = General {
+            external_ui_name: "zash".into(),
+            ..Default::default()
+        };
+        for (key, mut general) in [("external-ui", dir), ("external-ui-name", name)] {
+            let mut warnings = Vec::new();
+            host_owns_controller(&mut general, &mut warnings);
+            assert_eq!(general.external_ui, "", "{key}");
+            assert_eq!(general.external_ui_name, "", "{key}");
+            let noted: Vec<_> = warnings.iter().map(WarningView::path).collect();
+            assert_eq!(noted, [key]);
+        }
     }
 
     #[test]

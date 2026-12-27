@@ -13,6 +13,8 @@ mod readiness;
 mod seq;
 mod stream;
 mod tcp;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod wire;
 
 pub use attach::{Gather, INLINE_WRITE_SUPPORTED as INLINE_RX_SUPPORTED};
@@ -23,7 +25,7 @@ pub use engine::{
 };
 pub use readiness::{SocketOwner, SocketReady};
 pub use stream::{NetReadHalf, NetStream, NetWriteHalf};
-pub use tcp::{Egress, PAYLOAD_SLICES, TcpConfig};
+pub use tcp::{Egress, PAYLOAD_SLICES, TcpBufferCeilings, TcpConfig};
 
 #[cfg(test)]
 mod tests;

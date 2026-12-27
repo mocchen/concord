@@ -14,7 +14,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::super::{
-    Brutal, MuxDialFn, MuxProtocol, MuxSession, SingMuxClient, SingMuxOptions, serve_session,
+    Brutal, MuxDialFn, MuxProtocol, MuxSession, Pooled, SingMuxClient, SingMuxOptions,
+    serve_session,
 };
 
 const DIAL: Duration = Duration::from_millis(300);
@@ -50,7 +51,10 @@ fn slow_dials(options: SingMuxOptions, refused: bool) -> (Arc<SingMuxClient>, Ar
         })
     });
     let tasks = Tasks::current(Default::default(), Default::default());
-    (SingMuxClient::new(options, dial, tasks), dials)
+    (
+        SingMuxClient::with_windows(options, dial, tasks, None),
+        dials,
+    )
 }
 
 fn capped(max_connections: usize) -> SingMuxOptions {
@@ -242,7 +246,7 @@ async fn a_shared_dial_keeps_its_creators_chain_and_query_trail() {
             })
         });
         let tasks = Tasks::current(Default::default(), Default::default());
-        let client = SingMuxClient::new(capped(1), dial, tasks);
+        let client = SingMuxClient::with_windows(capped(1), dial, tasks, None);
         let scope = Default::default();
         let mut first = Box::pin(client.offer(&scope));
         let handoff = async {
@@ -387,10 +391,11 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
         max_streams: 1,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
 
@@ -462,16 +467,9 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
 
 struct Admitting(bool);
 
-impl MuxSession for Admitting {
+impl Pooled for Admitting {
     fn reserve(&self) -> crate::h2io::StreamGuard {
         crate::h2io::reserve_stream(&Arc::default())
-    }
-
-    fn open_reserved(
-        &self,
-        _: crate::h2io::StreamGuard,
-    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
     }
 
     fn streams(&self) -> usize {
@@ -483,6 +481,15 @@ impl MuxSession for Admitting {
     }
 
     fn close(&self) {}
+}
+
+impl MuxSession for Admitting {
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
 
     fn can_take_new_request(&self) -> bool {
         self.0
@@ -499,10 +506,11 @@ async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
         }),
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let draining: Arc<dyn MuxSession> = Arc::new(Admitting(false));
     lock(&client.pool).sessions.push(draining.clone());
@@ -516,16 +524,9 @@ async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
 
 struct AdmitsLater(std::sync::atomic::AtomicBool);
 
-impl MuxSession for AdmitsLater {
+impl Pooled for AdmitsLater {
     fn reserve(&self) -> crate::h2io::StreamGuard {
         crate::h2io::reserve_stream(&Arc::default())
-    }
-
-    fn open_reserved(
-        &self,
-        _: crate::h2io::StreamGuard,
-    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
     }
 
     fn streams(&self) -> usize {
@@ -537,6 +538,15 @@ impl MuxSession for AdmitsLater {
     }
 
     fn close(&self) {}
+}
+
+impl MuxSession for AdmitsLater {
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
 
     fn can_take_new_request(&self) -> bool {
         self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -545,16 +555,9 @@ impl MuxSession for AdmitsLater {
 
 struct Unanswered;
 
-impl MuxSession for Unanswered {
+impl Pooled for Unanswered {
     fn reserve(&self) -> crate::h2io::StreamGuard {
         crate::h2io::reserve_stream(&Arc::default())
-    }
-
-    fn open_reserved(
-        &self,
-        _: crate::h2io::StreamGuard,
-    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
     }
 
     fn streams(&self) -> usize {
@@ -566,6 +569,15 @@ impl MuxSession for Unanswered {
     }
 
     fn close(&self) {}
+}
+
+impl MuxSession for Unanswered {
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
 
     fn reset_unanswered(&self) -> bool {
         true
@@ -583,10 +595,11 @@ async fn only_brutal_picks_a_session_whose_reset_is_unanswered() {
             }),
             ..SingMuxOptions::default()
         };
-        let client = SingMuxClient::new(
+        let client = SingMuxClient::with_windows(
             options,
             dial,
             Tasks::current(Default::default(), Default::default()),
+            None,
         );
         lock(&client.pool).sessions.push(Arc::new(Unanswered));
         let picked = client.offer(&Default::default()).await.is_ok();
@@ -604,10 +617,11 @@ async fn brutal_asks_each_session_once_per_pick() {
         }),
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let session: Arc<dyn MuxSession> =
         Arc::new(AdmitsLater(std::sync::atomic::AtomicBool::new(false)));
@@ -630,10 +644,11 @@ async fn after_an_unanswered_open(
             Box::pin(async move { Ok(Box::new(near) as BoxStream) })
         })
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         SingMuxOptions::default(),
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
     let mut first = client

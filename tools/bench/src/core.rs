@@ -85,6 +85,8 @@ pub struct CoreSpec {
     pub sha256: String,
     pub size: u64,
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<Box<CoreSpec>>,
 }
 
 impl CoreSpec {
@@ -157,6 +159,7 @@ impl CoreSpec {
             sha256: hex::encode(Sha256::digest(&bytes)),
             size: bytes.len() as u64,
             version,
+            server: None,
         })
     }
 }
@@ -285,6 +288,7 @@ pub struct Launch<'a> {
     /// Concord takes the TUN section as an overlay; mihomo reads it from the profile; sing-box gets its own.
     pub tun: Option<Value>,
     pub mitm: Option<Value>,
+    pub mesh: Option<Value>,
     /// The bench server's certificate, for a client that cannot skip verification.
     pub trust: Option<PathBuf>,
     pub mixed: u16,
@@ -295,11 +299,61 @@ pub struct Launch<'a> {
     pub log_level: &'a str,
 }
 
+fn overlay(launch: &Launch<'_>) -> Value {
+    // The app's settings win over the profile's for these keys, as in the embedding app.
+    let mut overlay = json!({
+        "mixed-port": launch.mixed,
+        "allow-lan": false,
+        "log-level": launch.log_level,
+        "ipv6": false,
+        "find-process-mode": "off",
+    });
+    for (key, section) in [
+        ("tun", &launch.tun),
+        ("mitm", &launch.mitm),
+        ("mesh", &launch.mesh),
+    ] {
+        if let Some(section) = section {
+            overlay[key] = section.clone();
+        }
+    }
+    overlay
+}
+
+/// The profile, for Concord with the keys of the overlay in place of its own, each on one line.
+fn profile_of(launch: &Launch<'_>) -> String {
+    if !matches!(launch.spec.kind, Kind::Concord) {
+        return launch.profile.clone();
+    }
+    let overlay = overlay(launch);
+    let taken = |line: &&str| {
+        let key = line.split_once(':').map_or("", |(key, _)| key);
+        overlay.get(key).is_none()
+    };
+    let mut text: String = launch.profile.split_inclusive('\n').filter(taken).collect();
+    for (key, value) in overlay.as_object().into_iter().flatten() {
+        text.push_str(&format!("{key}: {value}\n"));
+    }
+    text
+}
+
+fn apply_params(launch: &Launch<'_>, profile: &Path) -> Value {
+    let path = profile.to_string_lossy();
+    // A baseline built before `source` reads `profile` and `overlay`; each core ignores the
+    // fields of the other.
+    json!({
+        "source": {"whole": {"path": path}},
+        "profile": {"path": path},
+        "overlay": overlay(launch),
+    })
+}
+
 pub struct Running {
     pub name: String,
     pub pid: u32,
     pub entry: Entry,
     pub ready: Duration,
+    pub server: Option<Child>,
     child: Child,
     control: Option<Control>,
 }
@@ -309,7 +363,7 @@ impl Running {
         std::fs::create_dir_all(&launch.home).map_err(|e| e.to_string())?;
         // Concord writes its effective config to `<home>/config.yaml`.
         let profile = launch.home.join("profile.yaml");
-        std::fs::write(&profile, &launch.profile).map_err(|e| e.to_string())?;
+        std::fs::write(&profile, profile_of(&launch)).map_err(|e| e.to_string())?;
         let log = std::fs::File::create(&launch.log).map_err(|e| e.to_string())?;
         let started = Instant::now();
         let mut setup = None;
@@ -340,8 +394,7 @@ impl Running {
                 std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
                 let mut command = isolate::command(&launch.spec.binary, &launch.placement);
                 command
-                    .arg("run")
-                    .arg("-c")
+                    .args(["run", "-c"])
                     .arg(path)
                     .arg("-D")
                     .arg(&launch.home)
@@ -394,25 +447,8 @@ impl Running {
                 let mut control = Control::open(endpoint.accept().await?, &text).await?;
                 let home = launch.home.to_string_lossy().into_owned();
                 control.call("core.init", json!({"home": home})).await?;
-                // The app's settings win over the profile's for these keys, as in the embedding app.
-                let mut overlay = json!({
-                    "mixed-port": launch.mixed,
-                    "allow-lan": false,
-                    "log-level": launch.log_level,
-                    "ipv6": false,
-                    "find-process-mode": "off",
-                });
-                if let Some(tun) = &launch.tun {
-                    overlay["tun"] = tun.clone();
-                }
-                if let Some(mitm) = &launch.mitm {
-                    overlay["mitm"] = mitm.clone();
-                }
                 control
-                    .call(
-                        "config.apply",
-                        json!({"profile": {"path": profile.to_string_lossy()}, "overlay": overlay}),
-                    )
+                    .call("config.apply", apply_params(&launch, &profile))
                     .await?;
                 control.call("engine.start", json!({})).await?;
                 setup = Some(started.elapsed());
@@ -427,6 +463,7 @@ impl Running {
             pid,
             entry: launch.entry,
             ready: Duration::ZERO,
+            server: None,
             child,
             control,
         };
@@ -475,7 +512,10 @@ impl Running {
     }
 
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        [Some(&mut self.child), self.server.as_mut()]
+            .into_iter()
+            .flatten()
+            .all(|child| matches!(child.try_wait(), Ok(None)))
     }
 
     /// Asks the core to exit and returns how long it took: Concord leaves when its
@@ -503,7 +543,12 @@ impl Running {
         {
             let _ = self.child.kill().await;
         }
-        started.elapsed()
+        let took = started.elapsed();
+        // The next arm's server binds the same port.
+        if let Some(mut server) = self.server.take() {
+            let _ = server.kill().await;
+        }
+        took
     }
 }
 
@@ -551,6 +596,8 @@ pub async fn echo_once(entry: Entry, target: SocketAddr) -> std::io::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use concord_proto::types::{ApplySource, ConfigApplyParams};
+
     use super::*;
 
     fn singbox(
@@ -567,6 +614,7 @@ mod tests {
             sha256: String::new(),
             size: 0,
             version: None,
+            server: None,
         };
         singbox_profile(&Launch {
             spec: &spec,
@@ -575,6 +623,7 @@ mod tests {
             proxy,
             tun,
             mitm: None,
+            mesh: None,
             trust: trust.map(PathBuf::from),
             mixed: 4321,
             placement: Placement {
@@ -586,6 +635,70 @@ mod tests {
             probe: SocketAddr::from(([127, 0, 0, 1], 1)),
             entry: Entry::Tun,
         })
+    }
+
+    #[test]
+    fn the_tailscale_case_reaches_config_apply_as_an_enabled_mesh_overlay() {
+        let spec = CoreSpec {
+            name: "arm".into(),
+            kind: Kind::Concord,
+            role: Role::of(Kind::Concord, false),
+            source: String::new(),
+            binary: PathBuf::new(),
+            sha256: String::new(),
+            size: 0,
+            version: None,
+            server: None,
+        };
+        let selected = crate::cases::find("tailscale").unwrap();
+        let mut case = crate::cases::build(selected, "10.9.0.2", 21_000, 0, Path::new("certs"));
+        case.proxy.as_mut().unwrap()["auth-key"] = json!("issued");
+        let launch = Launch {
+            spec: &spec,
+            home: PathBuf::new(),
+            profile: crate::cases::client_profile(&case, 4321, None, true),
+            proxy: case.proxy.clone(),
+            tun: None,
+            mitm: None,
+            mesh: crate::cases::mesh_section(&case),
+            trust: None,
+            mixed: 4321,
+            placement: Placement {
+                cpus: None,
+                netns: None,
+            },
+            log: PathBuf::new(),
+            log_level: "warning",
+            probe: SocketAddr::from(([127, 0, 0, 1], 1)),
+            entry: Entry::Socks(SocketAddr::from(([127, 0, 0, 1], 4321))),
+        };
+        assert!(launch.profile.contains("rules:\n  - MATCH,TAILSCALE\n"));
+        assert!(!launch.profile.contains("mesh"));
+        assert!(!launch.profile.contains("proxies"));
+        let params = apply_params(&launch, Path::new("profile.yaml"));
+        let applied = serde_json::from_value::<ConfigApplyParams>(params.clone()).unwrap();
+        assert!(matches!(applied.source, ApplySource::Whole { .. }));
+        let text = profile_of(&launch);
+        let written = concord_config::parse_raw_str(&text).unwrap().to_json();
+        assert_eq!(written["log-level"], "warning");
+        assert_eq!(written["mesh"], params["overlay"]["mesh"]);
+        assert_eq!(written["rule"], json!(["MATCH,TAILSCALE"]));
+        assert_eq!(params["profile"], json!({"path": "profile.yaml"}));
+        assert_eq!(
+            params["overlay"]["mesh"],
+            json!({"tailscale": {
+                "enable": true, "control-url": "http://10.9.0.2:21000", "auth-key": "issued",
+                "ephemeral": true, "accept-routes": true,
+            }})
+        );
+
+        let direct = crate::cases::find("direct").unwrap();
+        let direct = crate::cases::build(direct, "10.9.0.2", 21_000, 0, Path::new("certs"));
+        let without = Launch {
+            mesh: crate::cases::mesh_section(&direct),
+            ..launch
+        };
+        assert!(overlay(&without).get("mesh").is_none());
     }
 
     #[test]
@@ -676,6 +789,7 @@ mod tests {
             sha256: String::new(),
             size: 0,
             version: None,
+            server: None,
         };
         let on_tun = [core(Kind::Concord, true), core(Kind::Mihomo, true)];
         assert!(check_tun_cores(&on_tun, true, false).is_err());

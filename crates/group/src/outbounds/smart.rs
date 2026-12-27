@@ -5,7 +5,7 @@ use std::time::Duration;
 use concord_common::{CoreError, FlowMeta, Network, is_refused};
 use concord_platform::is_local_exhaustion;
 
-use super::{Chains, Outbounds, Resolved, non_route};
+use super::{Chains, Outbounds, Passed, Resolved, Route, non_route};
 use crate::group::{Group, Members, Touch};
 use crate::node::Node;
 use crate::smart::{FailKind, Owner, SmartFlow, Stamp, run};
@@ -87,8 +87,14 @@ impl Outbounds {
         self.smart_on(chain).next().is_some()
     }
 
+    pub fn network_epoch(&self) -> u64 {
+        self.shared.network.current()
+    }
+
+    /// `epoch` is the network the dial began on; a failure that outlived it is dropped.
     pub fn smart_dial_failed(
         &self,
+        epoch: u64,
         chain: &[Arc<str>],
         site: Option<&str>,
         err: &io::Error,
@@ -99,12 +105,18 @@ impl Outbounds {
             return;
         };
         let now = Stamp::now();
-        for on in self.smart_on(chain) {
-            let actions =
-                on.owner
-                    .state()
-                    .dial_failed(now, on.member, site, kind, elapsed, corroborated);
-            run(on.group, actions);
+        let booked = self.shared.network.publish_on(epoch, || {
+            self.smart_on(chain)
+                .map(|on| {
+                    let state = on.owner.state();
+                    let actions =
+                        state.dial_failed(now, on.member, site, kind, elapsed, corroborated);
+                    (on.group, actions)
+                })
+                .collect::<Vec<_>>()
+        });
+        for (group, actions) in booked.into_iter().flatten() {
+            run(group, actions);
         }
     }
 
@@ -141,26 +153,12 @@ impl Outbounds {
         (!taps.is_empty()).then(|| SmartFlow::new(taps))
     }
 
-    /// Which network each smart group was on, in `self.groups` order, for `feed_smart` to pass back.
-    pub(crate) fn smart_epochs(&self) -> Vec<Option<u64>> {
-        self.groups
-            .iter()
-            .map(|group| group.smart().map(|owner| owner.state().epoch()))
-            .collect()
-    }
-
     /// A round of tests that reached `url` hands each smart group on that URL the results for its own members.
-    /// `epochs` is `smart_epochs` from before the round; a group whose network changed since drops them.
-    pub(crate) fn feed_smart(
-        &self,
-        url: &crate::TestUrl,
-        results: &[(&Node, bool)],
-        epochs: &[Option<u64>],
-    ) {
+    /// `epoch` is the network the round began on; nothing is handed over once it changed.
+    pub(crate) fn feed_smart(&self, url: &crate::TestUrl, results: &[(&Node, bool)], epoch: u64) {
         let now = Stamp::now();
-        for (group, epoch) in self.groups.iter().zip(epochs) {
-            let (Some(owner), Some(epoch)) = (group.smart().filter(|_| group.url() == url), epoch)
-            else {
+        for group in &self.groups {
+            let Some(owner) = group.smart().filter(|_| group.url() == url) else {
                 continue;
             };
             let members = group.members();
@@ -174,17 +172,26 @@ impl Outbounds {
                 .map(|(node, answered)| (node.name().clone(), *answered))
                 .collect();
             if !own.is_empty() {
-                run(group, owner.state().probed(*epoch, now, &own));
+                let probed = self
+                    .shared
+                    .network
+                    .publish_on(epoch, || owner.state().probe_round(now, &own));
+                if let Some(actions) = probed {
+                    run(group, actions);
+                }
             }
         }
     }
 
     pub fn network_changed(&self) {
-        let now = Stamp::now();
-        for group in &self.groups {
-            if let Some(owner) = group.smart() {
-                run(group, owner.state().reset_network(now));
-            }
+        let resets: Vec<_> = self.shared.network.advance(|| {
+            self.groups
+                .iter()
+                .filter_map(|group| Some((group, group.smart()?.state().reset_network())))
+                .collect()
+        });
+        for (group, actions) in resets {
+            run(group, actions);
         }
     }
 
@@ -233,7 +240,7 @@ impl Outbounds {
         meta: &FlowMeta,
         host: Option<&str>,
         tried: &[Arc<str>],
-    ) -> Option<(Resolved, Arc<str>)> {
+    ) -> Option<(Route, Arc<str>)> {
         let on = self.smart_on(chain).next()?;
         let members = on.group.members();
         if pinned(on.group, &members) {
@@ -258,7 +265,7 @@ impl Outbounds {
             members.nodes().get(index).is_some_and(|node| {
                 matches!(
                     self.walk_with(node.clone(), meta, host, Touch::No, Chains::Skip),
-                    Resolved::Route { .. }
+                    Resolved::Route(_)
                 )
             })
         })
@@ -273,41 +280,28 @@ impl Outbounds {
         meta: &FlowMeta,
         host: Option<&str>,
         touch: Touch,
-    ) -> Option<(Resolved, Arc<str>)> {
+    ) -> Option<(Route, Arc<str>)> {
         let outer = on.chain.get(on.position..).unwrap_or_default();
+        let mut passed = Passed::default();
+        for group in outer.iter().rev().filter_map(|name| self.chain_group(name)) {
+            passed.enter(group);
+        }
         for index in order {
             let Some(node) = members.nodes().get(index) else {
                 continue;
             };
-            let Resolved::Route {
-                leaf,
-                chain: walked,
-                provider_chain: walked_providers,
-                exit_group,
-                udp,
-            } = self.walk(node.clone(), meta, host, touch)
-            else {
+            let Resolved::Route(walked) = self.walk(node.clone(), meta, host, touch) else {
                 continue;
             };
-            let mut outer_groups = outer.iter().rev().filter_map(|name| self.chain_group(name));
-            let exit_group = outer_groups
-                .clone()
-                .find(|group| group.is_load_balance())
-                .map(|group| group.name().clone())
-                .or(exit_group);
-            let udp = outer_groups
-                .find_map(|group| group.udp_decision())
-                .unwrap_or(udp);
-            let route = Resolved::Route {
-                leaf,
-                chain: walked.iter().chain(outer).cloned().collect(),
-                provider_chain: walked_providers
-                    .iter()
-                    .cloned()
-                    .chain(outer.iter().map(|_| Arc::from("")))
+            let outer_providers = outer.iter().map(|_| Arc::from(""));
+            let route = Route {
+                chain: walked.chain.iter().chain(outer).cloned().collect(),
+                provider_chain: (walked.provider_chain.iter().cloned())
+                    .chain(outer_providers)
                     .collect(),
-                exit_group,
-                udp,
+                exit_group: passed.exit_group.or(walked.exit_group),
+                udp: passed.udp.unwrap_or(walked.udp),
+                leaf: walked.leaf,
             };
             return Some((route, node.name().clone()));
         }

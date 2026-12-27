@@ -2,12 +2,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use concord_common::dial::{POOL_DIALS, refuse_loop};
 use concord_common::{
     Address, BoxStream, ConnStep, DialCx, DialEnv, Initiator, IpVersion, OutboundInfo,
     OutboundKind, PacketSession, SockOpts, Tasks,
 };
 use concord_config::proxy::{CommonOpts, IpVersionPref, ProxyDef};
-use concord_net::dial_stream;
+use concord_net::{dial_each, dial_stream};
 use concord_tls::{TlsConn, TlsConnector};
 use concord_transport::{DialScope, TransportStack};
 
@@ -79,6 +80,13 @@ impl Egress {
         self.version
     }
 
+    pub(crate) fn underlay(&self) -> concord_common::Underlay<'_> {
+        match self.via {
+            Some(_) => concord_common::Underlay::Dialer,
+            None => concord_common::Underlay::Own,
+        }
+    }
+
     pub(crate) fn is_via(&self) -> bool {
         self.via.is_some()
     }
@@ -139,6 +147,29 @@ impl Egress {
         let stream = dial_stream(&proxy_cx, server, self.version, &self.sock_opts(cx.env)).await?;
         cx.mark(ConnStep::Connected);
         Ok(stream)
+    }
+}
+
+impl Egress {
+    /// `dial` from the device's own socket. `admits` sees each endpoint as the socket will, with
+    /// `dialer-ip4p-convert` already applied.
+    pub(crate) async fn dial_device(
+        &self,
+        cx: &DialCx<'_>,
+        server: SocketAddr,
+        admits: impl Fn(SocketAddr) -> io::Result<()>,
+    ) -> io::Result<BoxStream> {
+        let opts = self.sock_opts(cx.env);
+        let (opts, sockets) = (&opts, &cx.env.sockets);
+        dial_each(cx, &Address::Socket(server), self.version, |addr| {
+            let endpoint = sockets.ip4p(addr);
+            let admitted = admits(endpoint);
+            async move {
+                admitted?;
+                sockets.connect_endpoint(endpoint, opts).await
+            }
+        })
+        .await
     }
 }
 
@@ -213,11 +244,8 @@ impl Link {
     pub(crate) async fn open(&self, cx: &DialCx<'_>) -> io::Result<BoxStream> {
         let scope = DialScope::from_cx(cx);
         if self.stack.owns_dial() {
-            if crate::link::pool_dialing(self.egress.name()) {
-                return Err(
-                    concord_common::CoreError::DialerLoop(self.egress.name().to_string()).into(),
-                );
-            }
+            // A pool may hold a lock across its dial, so a loop has to fail before it.
+            refuse_loop(&POOL_DIALS, self.egress.name())?;
             return self.stack.apply_owned(&self.transport_host, &scope).await;
         }
         let dial = || self.egress.dial(cx, &self.server);

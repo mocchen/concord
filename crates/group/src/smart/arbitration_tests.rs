@@ -75,7 +75,7 @@ fn an_arbitration_from_before_a_network_change_settles_nothing() {
     let old = timeout(&state, t0, "a", false)
         .arbitrate
         .expect("an arbitration starts");
-    state.reset_network(t0);
+    state.reset_network();
     pick(&state, t0, None, &cands(&names, &[10, 20]));
     let new = timeout(&state, t0, "a", false)
         .arbitrate
@@ -92,20 +92,6 @@ fn an_arbitration_from_before_a_network_change_settles_nothing() {
         "the new arbitration still runs"
     );
     state.arbitrated(t0, new.token, true, true);
-    assert!(penalty(&state, "a", t0) > 0.0);
-}
-
-#[test]
-fn a_test_started_before_a_network_change_settles_nothing() {
-    let state = state();
-    let t0 = base();
-    let names = names(&["a", "b"]);
-    let epoch = state.epoch();
-    state.reset_network(t0);
-    let results = [(names[A].clone(), false), (names[B].clone(), true)];
-    assert_eq!(state.probed(epoch, t0, &results), Actions::default());
-    assert_eq!(penalty(&state, "a", t0), 0.0);
-    state.probed(state.epoch(), t0, &results);
     assert!(penalty(&state, "a", t0) > 0.0);
 }
 

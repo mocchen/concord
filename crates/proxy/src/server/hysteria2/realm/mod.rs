@@ -31,7 +31,6 @@ use crate::server::{ServerEnv, ServerError};
 const EVENT_BUFFER: usize = 16;
 const MAX_PUNCH_ATTEMPTS: usize = 64;
 const MAX_PUNCH_ADDRESSES: usize = 8;
-const MAX_CONTROL_BODY: usize = 64 * 1024;
 const MAX_SSE_BUFFER: usize = 64 * 1024;
 const STUN_CACHE_TTL: Duration = Duration::from_secs(10);
 const SSE_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -58,7 +57,7 @@ impl RealmConfig {
     ) -> Result<Arc<Self>, ServerError> {
         let r = &cfg.realm;
         let target = parse_target(&r.server_url)
-            .map_err(|_| ServerError::Invalid("realm-opts: invalid server-url".to_owned()))?;
+            .map_err(|err| ServerError::Invalid(format!("realm-opts: {err}")))?;
         let tls = build_tls(r, env.home, env.trust)?;
         Ok(Arc::new(RealmConfig {
             target,

@@ -21,29 +21,24 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, Tasks};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use self::h2mux::H2MuxSession;
 use self::padding::{encode_request, padding_conn, protocol_conn};
-use self::pool::SessionPool;
 use self::smux::SmuxSession;
 use self::wire::{ErrorMessage, client_stream, client_stream_with_guard, mux_destination};
 use self::yamux::YamuxSession;
 use crate::h2io::StreamGuard;
 use crate::http1::invalid;
+use crate::session_pool::{Pooled, SessionPool};
 
-trait MuxSession: Send + Sync {
+trait MuxSession: Pooled {
     fn open(&self) -> BoxFuture<'_, io::Result<BoxStream>> {
         self.open_reserved(self.reserve())
     }
     fn open_reserved(&self, guard: StreamGuard) -> BoxFuture<'_, io::Result<BoxStream>>;
-    fn reserve(&self) -> StreamGuard;
-    fn streams(&self) -> usize;
-    fn is_closed(&self) -> bool;
-    fn close(&self);
     fn can_take_new_request(&self) -> bool {
         true
     }
@@ -142,12 +137,19 @@ impl Drop for CloseSession {
 pub struct SingMuxClient {
     opts: SingMuxOptions,
     dial: MuxDialFn,
-    pool: Mutex<SessionPool>,
+    pool: Arc<Mutex<SessionPool<dyn MuxSession>>>,
     tasks: Tasks,
+    /// On the HTTP/2 connections of the `h2mux` protocol.
+    windows: Option<concord_common::H2WindowLimit>,
 }
 
 impl SingMuxClient {
-    pub fn new(mut opts: SingMuxOptions, dial: MuxDialFn, tasks: Tasks) -> Arc<Self> {
+    pub fn with_windows(
+        mut opts: SingMuxOptions,
+        dial: MuxDialFn,
+        tasks: Tasks,
+        windows: Option<concord_common::H2WindowLimit>,
+    ) -> Arc<Self> {
         // sing-mux's `cmp.Or(maxStreams, minStreams, 8)` (`client.go:251`).
         if opts.max_connections == 0 && opts.max_streams == 0 {
             opts.max_streams = match opts.min_streams {
@@ -161,8 +163,9 @@ impl SingMuxClient {
         Arc::new(SingMuxClient {
             opts,
             dial,
-            pool: Mutex::new(SessionPool::default()),
+            pool: Arc::default(),
             tasks,
+            windows,
         })
     }
 
@@ -214,10 +217,7 @@ impl SingMuxClient {
     /// Closes every pooled session and cancels every dial under way, whose callers dial anew
     /// (sing-mux `client.go:399-407`).
     pub fn reset(&self) {
-        let evicted = lock(&self.pool).drain();
-        for session in evicted {
-            session.close();
-        }
+        SessionPool::reset(&self.pool);
     }
 
     async fn open_stream(
@@ -271,7 +271,14 @@ impl SingMuxClient {
             MuxProtocol::Smux => Arc::new(SmuxSession::client(conn, &self.tasks, reserved)),
             MuxProtocol::Yamux => Arc::new(YamuxSession::client(conn, &self.tasks, reserved)),
             MuxProtocol::H2Mux => Arc::new(
-                H2MuxSession::new(conn, &self.tasks, self.opts.tcp_timeout, reserved).await?,
+                H2MuxSession::new(
+                    conn,
+                    &self.tasks,
+                    self.opts.tcp_timeout,
+                    reserved,
+                    self.windows,
+                )
+                .await?,
             ),
         };
         if let Some(brutal) = self.opts.brutal

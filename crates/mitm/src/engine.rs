@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use bytes::Bytes;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::mesh::Refused;
 use concord_common::sync::lock;
-use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification};
+use concord_common::{BoxStream, CoreEvent, EventSink, H2WindowLimit, ScriptNotification};
 use concord_config::mitm::ScriptKind;
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
@@ -21,13 +22,18 @@ use tokio_util::sync::CancellationToken;
 use crate::body_pool::{BodyLease, BodyPool};
 use crate::ca::Authority;
 use crate::capture::CaptureStore;
-use crate::clienthello::{Alpn, ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello};
+use crate::clienthello::{
+    Alpn, ClientHello, HelloError, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello,
+};
 use crate::config::Config;
 use crate::cron::LocalClock;
 use crate::leave::{Authorization, Section};
-use crate::limits::{JqGate, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPool};
-use crate::script::{Script, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
+use crate::limits::{
+    JqGate, Limits, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPermit, ScriptPool,
+};
+use crate::script::{Grant, OUT_OF_MEMORY, Script, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
+use crate::shortage::{self, Room, Shortage, Unrun};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
 use crate::task::Tasks;
 
@@ -65,8 +71,27 @@ pub(crate) struct Shared {
     /// Cross-reload gate for dedicated `"mitm-jq"` OS threads: a timed-out thread keeps its permit
     /// until it exits, even after a reload tightens the limit.
     pub jq: JqGate,
+    pub upstream_windows: Option<H2WindowLimit>,
+    pub room: Arc<Room>,
     /// Cross-reload dynamic byte budget shared across winding-down and active engines.
     pub bodies: Arc<BodyPool>,
+}
+
+impl Shared {
+    /// Runs already under way keep what they hold.
+    pub(crate) fn apply_limits(&self, limits: &Limits) {
+        self.authority.set_cache_size(limits.certificate_cache);
+        self.captures.limit(
+            limits.capture_entries,
+            limits.capture_bytes,
+            limits.max_body_size,
+        );
+        self.script_pool
+            .configure(limits.script_memory as usize, limits.script_concurrency);
+        self.jq.slots.set_limit(limits.script_concurrency);
+        self.bodies
+            .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
+    }
 }
 
 #[derive(Default)]
@@ -116,12 +141,8 @@ impl Drop for SessionSlot {
     }
 }
 
-pub(crate) fn domain_of(flow: &InterceptFlow) -> &str {
-    flow.host.as_deref().unwrap_or_default()
-}
-
 pub(crate) fn host_of(flow: &InterceptFlow) -> String {
-    match (domain_of(flow), flow.dst_ip) {
+    match (flow.domain(), flow.dst_ip) {
         ("", Some(ip)) => ip.to_string(),
         (domain, _) => domain.to_string(),
     }
@@ -216,7 +237,7 @@ impl Core {
         }
         let hosts = &self.config.hosts;
         let port = flow.port;
-        let domain = domain_of(flow);
+        let domain = flow.domain();
         if port == HTTP_PORT && (self.config.plain_http || self.shared.dialer.reads_http(flow)) {
             return match (domain, flow.dst_ip) {
                 ("", Some(ip)) => {
@@ -230,7 +251,7 @@ impl Core {
             return false;
         }
         if !domain.is_empty() {
-            return if flow.sniffed {
+            return if flow.name.is_sniffed() {
                 hosts.matches_sniffed(domain, port)
             } else {
                 hosts.matches(domain, port)
@@ -254,8 +275,8 @@ impl Core {
         {
             return false;
         }
-        let (None, Some(ip)) = (&flow.host, flow.dst_ip) else {
-            return self.config.hosts.matches(domain_of(flow), flow.port);
+        let (None, Some(ip)) = (flow.name.rule(), flow.dst_ip) else {
+            return self.config.hosts.matches(flow.domain(), flow.port);
         };
         let key = (ip, flow.port);
         let cached = lock(&self.quic).get(&key);
@@ -280,17 +301,19 @@ impl Core {
     }
 
     /// Leaves a connection past the session limit to the tunnel.
-    pub fn enter_session(self: &Arc<Self>) -> Option<SessionSlot> {
+    pub fn enter_session(self: &Arc<Self>, host: &str) -> Option<SessionSlot> {
         let limit = self.config.limits.max_sessions;
         if self.sessions.fetch_add(1, Ordering::Relaxed) + 1 > limit && limit > 0 {
             self.sessions.fetch_sub(1, Ordering::Relaxed);
-            tracing::debug!("[MITM] {limit} sessions are open, a new one is relayed as is");
+            self.shared
+                .room
+                .tell(Shortage::Sessions, "decryption", host);
             return None;
         }
         Some(SessionSlot { core: self.clone() })
     }
 
-    pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), &'static str> {
+    pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), Shortage> {
         match kind {
             // Skipping a routing script could bypass what it rejects.
             ScriptKind::Rule | ScriptKind::Dns => return Ok(()),
@@ -301,7 +324,7 @@ impl Core {
             | ScriptKind::Generic => {}
         }
         if self.shared.pressure.level() >= PRESSURE_NO_SCRIPTS {
-            return Err("scripts are paused, memory is short");
+            return Err(Shortage::Pressure);
         }
         Ok(())
     }
@@ -310,24 +333,32 @@ impl Core {
         &self,
         script: &Script,
         mut invocation: ScriptInvocation,
-    ) -> Result<ScriptResult, ScriptError> {
+    ) -> Result<(ScriptResult, Arc<ScriptPermit>), Unrun> {
         let deadline = Instant::now() + script.timeout;
         let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
-            return Err(ScriptError("every script slot stayed taken".to_string()));
+            return Err(Unrun::Short(Shortage::Turn));
         };
         self.check_script_pressure(script.kind)
-            .map_err(|reason| ScriptError(reason.into()))?;
+            .map_err(Unrun::Short)?;
+        invocation.kind = script.kind.name().to_string();
+        let body = invocation.body().map_or(0, Bytes::len);
+        let left = self.shared.room.left();
+        let Some(heap) = shortage::script_heap(left, body, slot.memory_limit()) else {
+            return Err(Unrun::Short(Shortage::Memory));
+        };
         invocation.name.clone_from(&script.name);
         invocation.path.clone_from(&script.path);
-        invocation.kind = script.kind.name().to_string();
         invocation.argument.clone_from(&script.argument);
         invocation.body_mode = script.body_mode;
         invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
-        invocation.memory_limit = slot.memory_limit();
-        invocation.permit = Some(slot);
-        invocation.input_pool = Some(self.shared.bodies.clone());
-        invocation.trust = Some(self.trust.clone());
+        let slot = Arc::new(slot);
+        let grant = Grant {
+            slot: slot.clone(),
+            memory: heap,
+            bodies: self.shared.bodies.clone(),
+            trust: self.trust.clone(),
+        };
         let events = self.shared.events.clone();
         let (connection, exchange) = (invocation.connection, invocation.exchange);
         invocation.notify = Some(Arc::new(move |mut notice: ScriptNotification| {
@@ -337,9 +368,13 @@ impl Core {
                 events.publish(CoreEvent::ScriptNotification(notice));
             }
         }));
-        match timeout_at(deadline, script.program.run(invocation)).await {
-            Ok(result) => result,
-            Err(_) => Err(ScriptError("the script ran out of time".to_string())),
+        match timeout_at(deadline, script.program.run(invocation, grant)).await {
+            Ok(Err(err)) if heap < slot.memory_limit() && err.0.starts_with(OUT_OF_MEMORY) => {
+                Err(Unrun::Short(Shortage::Memory))
+            }
+            // The slot bounds what was returned until the caller has taken it.
+            Ok(result) => Ok((result?, slot)),
+            Err(_) => Err(Unrun::Short(Shortage::Time)),
         }
     }
 }
@@ -359,22 +394,6 @@ impl MitmEngine {
         trust: Arc<TrustStore>,
         tasks: concord_common::Tasks,
     ) -> MitmEngine {
-        shared
-            .authority
-            .set_cache_size(config.limits.certificate_cache);
-        shared.captures.limit(
-            config.limits.capture_entries,
-            config.limits.capture_bytes,
-            config.limits.max_body_size,
-        );
-        let limits = config.limits;
-        shared
-            .script_pool
-            .configure(limits.script_memory as usize, limits.script_concurrency);
-        shared.jq.slots.set_limit(limits.script_concurrency);
-        shared
-            .bodies
-            .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
         let core = Arc::new(Core {
             section: Section::of(config.decrypt_tls, &config.ca_fingerprint),
             config,
@@ -414,10 +433,6 @@ impl MitmEngine {
         self.core.trust.clone()
     }
 
-    pub fn match_tcp(&self, flow: &InterceptFlow) -> bool {
-        self.core.match_tcp(flow)
-    }
-
     async fn offer_tls(
         &self,
         flow: &InterceptFlow,
@@ -429,17 +444,16 @@ impl MitmEngine {
             return declined(peeker);
         }
         let protocols = core.client_protocols();
-        let Some(hello) = read_hello(flow, &mut peeker, protocols, deadline).await else {
+        let Some(hello) =
+            read_hello(&core.shared.room, flow, &mut peeker, protocols, deadline).await
+        else {
             return declined(peeker);
         };
         let mut flow = flow.clone();
         let server_name = if hello.server_name.is_empty() {
             host_of(&flow)
         } else {
-            if domain_of(&flow).is_empty() {
-                flow.host = Some(hello.server_name.as_str().into());
-                flow.sniffed = true;
-            }
+            flow.name.sniff_unnamed(&hello.server_name);
             hello.server_name.clone()
         };
         if !core.config.hosts.matches_sniffed(&server_name, flow.port) {
@@ -449,7 +463,7 @@ impl MitmEngine {
             tracing::debug!("[MITM] {server_name} offers no protocol served here, relayed as is");
             return declined(peeker);
         }
-        let Some(slot) = core.enter_session() else {
+        let Some(slot) = core.enter_session(&server_name) else {
             return declined(peeker);
         };
         let session = Session::new(
@@ -562,8 +576,10 @@ async fn sniff(peeker: &mut Peeker) -> Sniffed {
     timeout_at(deadline, method).await.unwrap_or(Sniffed::Other)
 }
 
-/// The ClientHello due by `deadline`; `None`, logged when it is malformed, to relay as is.
+/// The ClientHello due by `deadline`; `None`, logged when it is malformed or has no room, to
+/// relay as is.
 async fn read_hello(
+    room: &Room,
     flow: &InterceptFlow,
     peeker: &mut Peeker,
     served: &[&str],
@@ -571,6 +587,10 @@ async fn read_hello(
 ) -> Option<ClientHello> {
     match timeout_at(deadline, peek_client_hello(peeker, served)).await {
         Ok(Ok(hello)) => Some(hello),
+        Ok(Err(HelloError::OverBudget)) => {
+            room.tell(Shortage::Bodies, "decryption", &host_of(flow));
+            None
+        }
         Ok(Err(err)) => {
             tracing::debug!(
                 "[MITM] {} --> {} is relayed as is: {err}",
@@ -620,7 +640,7 @@ impl ConnInterceptor for MitmEngine {
             Sniffed::Other => return declined(peeker),
             Sniffed::Http => {}
         }
-        let Some(slot) = core.enter_session() else {
+        let Some(slot) = core.enter_session(&host_of(flow)) else {
             return declined(peeker);
         };
         let session = Session::new(core.clone(), Scheme::Http, host_of(flow), flow.clone());
@@ -671,7 +691,14 @@ mod tests {
             panic!("the first byte was not read");
         };
         let flow = crate::testing::flow("slow.example.test", 443);
-        let hello = read_hello(&flow, &mut peeker, &[ALPN_HTTP1], deadline).await;
+        let hello = read_hello(
+            &Room::new(None),
+            &flow,
+            &mut peeker,
+            &[ALPN_HTTP1],
+            deadline,
+        )
+        .await;
         assert_eq!(hello.unwrap().server_name, "slow.example.test");
         drop(writer.await.unwrap());
     }

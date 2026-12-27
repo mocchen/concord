@@ -12,6 +12,17 @@ pub struct Credential {
     pub pass: String,
 }
 
+impl Credential {
+    /// A `user:password` line; the password may hold more colons.
+    pub fn parse(line: &str) -> Option<Self> {
+        let (user, pass) = line.split_once(':')?;
+        Some(Credential {
+            user: user.to_owned(),
+            pass: pass.to_owned(),
+        })
+    }
+}
+
 /// Which browser origins may call the external controller, as mihomo's `external-controller-cors`.
 /// No origin at all refuses every cross-origin request; a profile cannot ask for that, since mihomo
 /// reads an empty `allow-origins` as every origin.
@@ -45,8 +56,9 @@ impl ControllerCors {
     }
 }
 
+/// What a reload can leave as it is of the global listeners; `authentication` it always replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct General {
+pub struct ListenSettings {
     pub port: u16,
     pub socks_port: u16,
     pub mixed_port: u16,
@@ -56,8 +68,30 @@ pub struct General {
     pub bind_address: String,
     pub lan_allowed_ips: Vec<IpCidr>,
     pub lan_disallowed_ips: Vec<IpCidr>,
-    pub authentication: Vec<Credential>,
     pub skip_auth_prefixes: Vec<IpCidr>,
+}
+
+impl Default for ListenSettings {
+    fn default() -> Self {
+        ListenSettings {
+            port: 0,
+            socks_port: 0,
+            mixed_port: 0,
+            redir_port: 0,
+            tproxy_port: 0,
+            allow_lan: false,
+            bind_address: "*".to_string(),
+            lan_allowed_ips: everywhere(),
+            lan_disallowed_ips: Vec::new(),
+            skip_auth_prefixes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct General {
+    pub listen: ListenSettings,
+    pub authentication: Vec<Credential>,
     pub mode: TunnelMode,
     pub log_level: LogLevel,
     pub ipv6: bool,
@@ -70,11 +104,14 @@ pub struct General {
     pub keep_alive_interval: u32,
     pub disable_keep_alive: bool,
     pub global_ua: String,
+    pub etag_support: bool,
     pub geo_auto_update: bool,
     pub geo_update_interval: u32,
     pub external_controller: String,
     pub secret: String,
     pub external_controller_cors: ControllerCors,
+    pub external_ui: String,
+    pub external_ui_name: String,
     pub memory_watchdog: bool,
     pub memory_limit: u64,
     pub memory_safety_margin: u64,
@@ -84,17 +121,8 @@ pub struct General {
 impl Default for General {
     fn default() -> Self {
         General {
-            port: 0,
-            socks_port: 0,
-            mixed_port: 0,
-            redir_port: 0,
-            tproxy_port: 0,
-            allow_lan: false,
-            bind_address: "*".to_string(),
-            lan_allowed_ips: everywhere(),
-            lan_disallowed_ips: Vec::new(),
+            listen: ListenSettings::default(),
             authentication: Vec::new(),
-            skip_auth_prefixes: Vec::new(),
             mode: TunnelMode::Rule,
             log_level: LogLevel::Info,
             ipv6: true,
@@ -107,17 +135,29 @@ impl Default for General {
             keep_alive_interval: 0,
             disable_keep_alive: false,
             global_ua: DEFAULT_GLOBAL_UA.to_string(),
+            etag_support: true,
             geo_auto_update: false,
             geo_update_interval: 24,
             external_controller: String::new(),
             secret: String::new(),
             external_controller_cors: ControllerCors::default(),
+            external_ui: String::new(),
+            external_ui_name: String::new(),
             memory_watchdog: false,
             memory_limit: 0,
             memory_safety_margin: 0,
             memory_report_only: false,
         }
     }
+}
+
+/// Never refuses the profile: these count only when the core owns it, and a host's profile
+/// loads whatever they hold.
+fn text_or_skipped(f: &mut Fields<'_>, key: &str) -> String {
+    f.string(key).unwrap_or_else(|_| {
+        f.note_skipped(key, "expected a string");
+        String::new()
+    })
 }
 
 /// mihomo's `lan-allowed-ips` default (`config/config.go`, `UnmarshalRawConfig`).
@@ -151,32 +191,25 @@ impl General {
     /// default. Both are returned as notes.
     pub fn read(map: &Map) -> Result<(General, Vec<Ignored>)> {
         let mut f = Fields::new(map, "", false);
-        let mut general = General {
-            port: f.loose_port("port", 0)?,
-            socks_port: f.loose_port("socks-port", 0)?,
-            mixed_port: f.loose_port("mixed-port", 0)?,
-            redir_port: f.loose_port("redir-port", 0)?,
-            tproxy_port: f.loose_port("tproxy-port", 0)?,
-            allow_lan: f.boolean("allow-lan")?,
-            ..General::default()
-        };
-        for line in f.strings("authentication")? {
-            if let Some((user, pass)) = line.split_once(':') {
-                general.authentication.push(Credential {
-                    user: user.to_string(),
-                    pass: pass.to_string(),
-                });
-            }
-        }
-        general.skip_auth_prefixes = prefixes(&mut f, "skip-auth-prefixes")?;
+        let mut general = General::default();
+        let listen = &mut general.listen;
+        listen.port = f.loose_port("port", 0)?;
+        listen.socks_port = f.loose_port("socks-port", 0)?;
+        listen.mixed_port = f.loose_port("mixed-port", 0)?;
+        listen.redir_port = f.loose_port("redir-port", 0)?;
+        listen.tproxy_port = f.loose_port("tproxy-port", 0)?;
+        listen.allow_lan = f.boolean("allow-lan")?;
+        let lines = f.strings("authentication")?;
+        general.authentication = lines.iter().filter_map(|l| Credential::parse(l)).collect();
+        general.listen.skip_auth_prefixes = prefixes(&mut f, "skip-auth-prefixes")?;
         if let Some(bind) = f.opt_string("bind-address")? {
-            general.bind_address = bind;
+            general.listen.bind_address = bind;
         }
         // yaml.v3 sets a slice written as null to nil, which admits no one.
         if map.contains_key("lan-allowed-ips") {
-            general.lan_allowed_ips = prefixes(&mut f, "lan-allowed-ips")?;
+            general.listen.lan_allowed_ips = prefixes(&mut f, "lan-allowed-ips")?;
         }
-        general.lan_disallowed_ips = prefixes(&mut f, "lan-disallowed-ips")?;
+        general.listen.lan_disallowed_ips = prefixes(&mut f, "lan-disallowed-ips")?;
         if let Some(mode) = f.opt_string("mode")? {
             general.mode = choice(mode, TunnelMode::parse, "mode", "mode")?;
         }
@@ -202,11 +235,14 @@ impl General {
         if let Some(ua) = f.opt_string("global-ua")? {
             general.global_ua = ua;
         }
+        general.etag_support = f.opt_bool("etag-support")?.unwrap_or(true);
         general.geo_auto_update = f.boolean("geo-auto-update")?;
         general.geo_update_interval =
             f.loose("geo-update-interval", general.geo_update_interval)?;
         general.external_controller = f.string("external-controller")?;
         general.secret = f.string("secret")?;
+        general.external_ui = text_or_skipped(&mut f, "external-ui");
+        general.external_ui_name = text_or_skipped(&mut f, "external-ui-name");
         general.memory_watchdog = f.boolean("memory-watchdog")?;
         general.memory_limit = f.loose("memory-limit", 0)?;
         general.memory_safety_margin = f.loose("memory-safety-margin", 0)?;
@@ -267,8 +303,8 @@ mod tests {
         map.insert("mode".into(), json!("Global"));
         map.insert("authentication".into(), json!(["a:b:c", "nocolon"]));
         let general = General::from_map(&map).unwrap();
-        assert_eq!(general.mixed_port, 7890);
-        assert!(general.allow_lan);
+        assert_eq!(general.listen.mixed_port, 7890);
+        assert!(general.listen.allow_lan);
         assert_eq!(general.mode, TunnelMode::Global);
         assert_eq!(
             general.authentication,
@@ -287,7 +323,7 @@ mod tests {
             json!(["127.0.0.1/8", "::1/128"]),
         );
         let general = General::from_map(&map).unwrap();
-        assert_eq!(general.skip_auth_prefixes.len(), 2);
+        assert_eq!(general.listen.skip_auth_prefixes.len(), 2);
         map.insert("skip-auth-prefixes".into(), json!(["127.0.0.1"]));
         assert!(General::from_map(&map).is_err());
     }
@@ -295,11 +331,14 @@ mod tests {
     #[test]
     fn the_lan_keys_follow_mihomo() {
         let defaults = General::from_map(&general_defaults()).unwrap();
-        assert_eq!(defaults.bind_address, "*");
-        assert_eq!(defaults.lan_allowed_ips, everywhere());
-        assert!(defaults.lan_disallowed_ips.is_empty());
+        assert_eq!(defaults.listen.bind_address, "*");
+        assert_eq!(defaults.listen.lan_allowed_ips, everywhere());
+        assert!(defaults.listen.lan_disallowed_ips.is_empty());
         assert_eq!(
-            General::from_map(&Map::new()).unwrap().lan_allowed_ips,
+            General::from_map(&Map::new())
+                .unwrap()
+                .listen
+                .lan_allowed_ips,
             everywhere()
         );
 
@@ -311,12 +350,18 @@ mod tests {
         );
         map.insert("lan-disallowed-ips".into(), json!(["192.168.1.1/32"]));
         let general = General::from_map(&map).unwrap();
-        assert_eq!(general.bind_address, "192.168.1.2");
-        assert_eq!(general.lan_allowed_ips.len(), 2);
-        assert_eq!(general.lan_disallowed_ips.len(), 1);
+        assert_eq!(general.listen.bind_address, "192.168.1.2");
+        assert_eq!(general.listen.lan_allowed_ips.len(), 2);
+        assert_eq!(general.listen.lan_disallowed_ips.len(), 1);
 
         map.insert("lan-allowed-ips".into(), serde_json::Value::Null);
-        assert!(General::from_map(&map).unwrap().lan_allowed_ips.is_empty());
+        assert!(
+            General::from_map(&map)
+                .unwrap()
+                .listen
+                .lan_allowed_ips
+                .is_empty()
+        );
         map.insert("lan-disallowed-ips".into(), json!(["192.168.1.1"]));
         assert!(General::from_map(&map).is_err());
     }

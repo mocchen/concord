@@ -6,7 +6,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-mod singbox;
+mod reality;
+pub mod singbox;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Spec {
@@ -106,6 +107,11 @@ pub const ALL: &[Spec] = &[
     ),
     spec("vless-jls", true, "vless over TCP JLS"),
     spec(
+        "vless-reality-vision",
+        true,
+        "vless with Vision over REALITY, whose dest is the origin's HTTPS port",
+    ),
+    spec(
         "vless-encryption",
         true,
         "VLESS ML-KEM-768 + X25519 encryption, 1-RTT",
@@ -191,6 +197,8 @@ pub const ALL: &[Spec] = &[
     ),
     spec("tuic", true, "tuic v5 over QUIC"),
     spec("tuic-bbr", false, "tuic v5 over QUIC with BBR"),
+    spec("trusttunnel", true, "TrustTunnel over HTTP/2"),
+    spec("trusttunnel-quic", true, "TrustTunnel over HTTP/3"),
     spec(
         "masque-l4",
         false,
@@ -222,6 +230,16 @@ pub const ALL: &[Spec] = &[
         "openvpn-tcp",
         true,
         "OpenVPN over TCP, tls-crypt, AES-256-GCM (needs --openvpn and --link)",
+    ),
+    spec(
+        "easytier",
+        true,
+        "EasyTier over TCP to an official easytier-core routing the origin (needs --easytier and --link)",
+    ),
+    spec(
+        "easytier-udp",
+        true,
+        "EasyTier over UDP to an official easytier-core routing the origin (needs --easytier and --link)",
     ),
     spec(
         "tailscale",
@@ -288,6 +306,13 @@ impl Case {
         self.spec.name
     }
 
+    pub fn has_peer_server(&self) -> bool {
+        self.gost.is_some()
+            || self.openvpn.is_some()
+            || self.tailscale
+            || crate::peers::easytier_transport(self.name()).is_some()
+    }
+
     pub fn rule_target(&self) -> &str {
         if self.proxy.is_some() {
             self.spec.name
@@ -310,6 +335,8 @@ pub fn needs_mihomo(spec: Spec) -> bool {
             | "openvpn"
             | "openvpn-tcp"
             | "tailscale"
+            | "easytier"
+            | "easytier-udp"
     ) && !is_mitm(spec)
 }
 
@@ -371,7 +398,7 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
     if let Some(case) = singbox::case(spec, host, port, certs) {
         return case;
     }
-    if let Some(case) = crate::tailscale::case(spec, host, port) {
+    if let Some(case) = crate::peers::case(spec, host, port) {
         return case;
     }
     if let Some(case) = crate::openvpn::case(spec, host, port, certs) {
@@ -462,6 +489,7 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
             ),
             json!({"uuid": UUID, "tls": true, "servername": "localhost", "jls-opts": {"username": "name", "password": "secret"}}),
         ),
+        "vless-reality-vision" => reality::vision(host, decoy),
         "vless-tls" | "vless-grpc-tls" => vless_tls_case(&tls, spec.name == "vless-grpc-tls"),
         "vless-encryption" | "vless-encryption-0rtt" => {
             let rtt = if spec.name.ends_with("0rtt") {
@@ -554,8 +582,8 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
                 &insecure,
             ),
         ),
-        "tuic" => tuic_case(&tls, &insecure, None),
-        "tuic-bbr" => tuic_case(&tls, &insecure, Some("bbr")),
+        "tuic" | "tuic-bbr" => tuic_case(spec.name, &tls, &insecure),
+        "trusttunnel" | "trusttunnel-quic" => trusttunnel_case(spec.name, &tls, &insecure),
         "snell" => (
             "snell",
             "snell",
@@ -583,9 +611,7 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
             "    transport: TCP\n    users:\n      mu: mp\n".to_string(),
             json!({"transport": "TCP", "username": "mu", "password": "mp"}),
         ),
-        _ => {
-            return Case::bare(spec);
-        }
+        _ => return Case::bare(spec),
     };
     let listener = format!(
         "  - name: {}\n    type: {listener_kind}\n    listen: {host}\n    port: {port}\n{body}",
@@ -623,18 +649,37 @@ fn vless_tls_case(tls: &str, grpc: bool) -> (&'static str, &'static str, String,
 }
 
 fn tuic_case(
+    name: &str,
     tls: &str,
     insecure: &Value,
-    cc: Option<&str>,
 ) -> (&'static str, &'static str, String, Value) {
     let mut server = format!("    users:\n      {TUIC_UUID}: tuic-pw\n    alpn: [h3]\n");
     let mut client = json!({"uuid": TUIC_UUID, "password": "tuic-pw", "alpn": ["h3"]});
-    if let Some(cc) = cc {
-        server.push_str(&format!("    congestion-controller: {cc}\n"));
-        client["congestion-controller"] = json!(cc);
+    if name == "tuic-bbr" {
+        server.push_str("    congestion-controller: bbr\n");
+        client["congestion-controller"] = json!("bbr");
     }
     server.push_str(tls);
     ("tuic", "tuic", server, merge(client, insecure))
+}
+
+fn trusttunnel_case(
+    name: &str,
+    tls: &str,
+    insecure: &Value,
+) -> (&'static str, &'static str, String, Value) {
+    let quic = name == "trusttunnel-quic";
+    let network = if quic { "udp" } else { "tcp" };
+    let server = format!(
+        "    users:\n      - username: bench\n        password: tt-pw\n    network: [{network}]\n{tls}"
+    );
+    let client = json!({"username": "bench", "password": "tt-pw", "quic": quic});
+    (
+        "trusttunnel",
+        "trusttunnel",
+        server,
+        merge(client, insecure),
+    )
 }
 
 /// Also names the server's address, for a client that dials its TLS name. Valid for days, not
@@ -653,28 +698,32 @@ pub fn write_certs(dir: &Path, server: IpAddr) -> std::io::Result<()> {
     crate::openvpn::write_pki(dir)
 }
 
-/// Both clients get the same profile, including rematch's second rule walk; Concord takes
-/// Tailscale under `mesh.tailscale` with the built-in `TAILSCALE` policy while mihomo keeps it
-/// as a proxy entry.
+/// Concord's `mesh` section for the case, which goes in the `config.apply` overlay as the app sets it.
+pub fn mesh_section(case: &Case) -> Option<Value> {
+    if !case.tailscale {
+        return None;
+    }
+    let mut node = case.proxy.clone()?;
+    let map = node.as_object_mut()?;
+    for proxy_only in ["name", "type", "udp"] {
+        map.remove(proxy_only);
+    }
+    map.insert("enable".into(), json!(true));
+    Some(json!({"tailscale": node}))
+}
+
+/// Both clients get the same profile, including rematch's second rule walk, except for
+/// Tailscale: mihomo takes it as a proxy entry, Concord as the built-in `TAILSCALE` policy of
+/// its [`mesh_section`].
 pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>, concord: bool) -> String {
-    let (mesh, proxies, target) = if concord && case.tailscale {
-        let mut ts = case.proxy.clone().unwrap_or_else(|| json!({}));
-        if let Some(map) = ts.as_object_mut() {
-            map.remove("name");
-            map.remove("type");
-            map.remove("udp");
-        }
-        (
-            format!("mesh:\n  tailscale: {ts}\n"),
-            String::new(),
-            "TAILSCALE",
-        )
+    let (proxies, target) = if concord && case.tailscale {
+        (String::new(), "TAILSCALE")
     } else {
         let proxies = match &case.proxy {
             Some(proxy) => format!("proxies:\n  - {proxy}\n"),
             None => String::new(),
         };
-        (String::new(), proxies, case.rule_target())
+        (proxies, case.rule_target())
     };
     let tun = tun.map(|t| format!("tun: {t}\n")).unwrap_or_default();
     let sub_rules = if case.spec.name == "rematch" {
@@ -685,7 +734,7 @@ pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>, concord: boo
     format!(
         "mixed-port: {mixed}\nallow-lan: false\nmode: rule\nlog-level: error\nipv6: false\n\
          find-process-mode: off\ngeo-auto-update: false\nunified-delay: false\n\
-         dns:\n  enable: false\n{tun}{mesh}{proxies}rules:\n  - MATCH,{target}\n{sub_rules}"
+         dns:\n  enable: false\n{tun}{proxies}rules:\n  - MATCH,{target}\n{sub_rules}"
     )
 }
 
@@ -700,14 +749,6 @@ pub fn server_config(cases: &[Case]) -> String {
         config = config.replace("listeners:\n", "");
     }
     config
-}
-
-pub fn singbox_config(cases: &[Case]) -> Value {
-    json!({
-        "log": {"level": "error"},
-        "inbounds": cases.iter().filter_map(|c| c.singbox_listener.clone()).collect::<Vec<_>>(),
-        "outbounds": [{"type": "direct", "tag": "direct"}]
-    })
 }
 
 /// A profile shaped like a large subscription: `proxies` shadowsocks nodes in one

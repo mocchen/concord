@@ -102,10 +102,11 @@ fn service_paths_match_gun() {
 #[tokio::test]
 async fn request_shape_and_large_echo() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let conn = client.dial(&Default::default()).await.unwrap();
     let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 247) as u8).collect();
@@ -137,10 +138,11 @@ async fn custom_user_agent_is_sent() {
     let seen = Arc::new(Seen::default());
     let mut o = opts();
     o.user_agent = "my-agent".into();
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         o,
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"x").await.unwrap();
@@ -153,10 +155,11 @@ async fn custom_user_agent_is_sent() {
 #[tokio::test]
 async fn streams_share_one_connection_by_default() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conns = Vec::new();
     for _ in 0..5 {
@@ -177,7 +180,12 @@ async fn streams_share_one_connection_by_default() {
 async fn a_barred_dial_through_the_stack_never_joins_the_warm_connection() {
     let seen = Arc::new(Seen::default());
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let client = GunClient::new(opts(), dial_to_server(seen.clone(), 200), tasks.clone());
+    let client = GunClient::with_windows(
+        opts(),
+        dial_to_server(seen.clone(), 200),
+        tasks.clone(),
+        None,
+    );
     let stack = crate::TransportStack::new(vec![crate::Layer::Grpc(client)], tasks);
     let _warm = stack
         .apply_owned("node.test", &Default::default())
@@ -200,10 +208,11 @@ async fn max_streams_opens_another_connection_when_full() {
     let seen = Arc::new(Seen::default());
     let mut o = opts();
     o.max_streams = 2;
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         o,
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conns = Vec::new();
     for _ in 0..5 {
@@ -221,10 +230,11 @@ async fn max_connections_bounds_the_pool_and_min_streams_fills_first() {
     let mut o = opts();
     o.max_connections = 2;
     o.min_streams = 3;
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         o,
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conns = Vec::new();
     for _ in 0..3 {
@@ -240,10 +250,11 @@ async fn max_connections_bounds_the_pool_and_min_streams_fills_first() {
 #[tokio::test]
 async fn half_close_still_delivers_the_reply() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server(seen, 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"last words").await.unwrap();
@@ -256,10 +267,11 @@ async fn half_close_still_delivers_the_reply() {
 #[tokio::test]
 async fn a_failing_status_is_a_read_error() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server(seen, 404),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conn = client.dial(&Default::default()).await.unwrap();
     conn.write_all(b"x").await.unwrap();
@@ -271,15 +283,16 @@ async fn a_failing_status_is_a_read_error() {
 #[tokio::test]
 async fn a_dead_connection_is_replaced() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server(seen.clone(), 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     drop(client.dial(&Default::default()).await.unwrap());
     {
         let transport = lock(&client.pool).first().cloned().unwrap();
-        transport.close();
+        transport.reset();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut conn = client.dial(&Default::default()).await.unwrap();
@@ -293,10 +306,11 @@ async fn a_dead_connection_is_replaced() {
 #[tokio::test]
 async fn split_halves_echo_concurrently_and_shutdown_keeps_reading() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server(seen, 200),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let (mut rd, mut wr) = client.dial(&Default::default()).await.unwrap().into_split();
     let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 241) as u8).collect();
@@ -320,12 +334,36 @@ async fn echo_once(conn: &mut BoxStream, byte: u8) {
 }
 
 #[tokio::test]
+async fn a_reset_ends_the_streams_of_pooled_connections() {
+    let seen = Arc::new(Seen::default());
+    let client = GunClient::with_windows(
+        opts(),
+        dial_to_server(seen.clone(), 200),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
+    );
+    let mut old = client.dial(&Default::default()).await.unwrap();
+    echo_once(&mut old, 1).await;
+    client.reset_sessions();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), old.read(&mut byte)).await;
+    assert!(!matches!(
+        read.expect("the stream outlived the reset"),
+        Ok(1)
+    ));
+    let mut new = client.dial(&Default::default()).await.unwrap();
+    echo_once(&mut new, 2).await;
+    assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn peer_stream_limit_opens_another_connection_by_default() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server_with_limit(seen.clone(), 200, Some(2)),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conns = Vec::new();
     for idx in 0..5u8 {
@@ -348,10 +386,11 @@ async fn explicit_max_connections_opens_another_connection_past_peer_limit() {
     let seen = Arc::new(Seen::default());
     let mut o = opts();
     o.max_connections = 1;
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         o,
         dial_to_server_with_limit(seen.clone(), 200, Some(2)),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conns = Vec::new();
     for idx in 0..3u8 {
@@ -374,10 +413,11 @@ async fn explicit_max_connections_spills_at_peer_limit_before_min_streams() {
     let mut o = opts();
     o.max_connections = 2;
     o.min_streams = 4;
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         o,
         dial_to_server_with_limit(seen.clone(), 200, Some(2)),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conns = Vec::new();
     for idx in 0..5u8 {
@@ -399,10 +439,11 @@ async fn max_streams_above_peer_limit_opens_another_connection() {
     let seen = Arc::new(Seen::default());
     let mut o = opts();
     o.max_streams = 10;
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         o,
         dial_to_server_with_limit(seen.clone(), 200, Some(2)),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conns = Vec::new();
     for idx in 0..3u8 {
@@ -537,10 +578,11 @@ async fn pick_evicts_a_transport_whose_driver_ended() {
             })
         })
     };
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut first = client.dial(&Default::default()).await.unwrap();
     echo_once(&mut first, 1).await;
@@ -565,10 +607,11 @@ async fn pick_evicts_a_transport_whose_h2_streams_lock_is_poisoned() {
 
     let seen = Arc::new(Seen::default());
     let release = Arc::new(tokio::sync::Notify::new());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_hold_first_then_echo(seen.clone(), release.clone()),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut first = client.dial(&Default::default()).await.unwrap();
     let first_transport = lock(&client.pool).first().cloned().unwrap();
@@ -597,10 +640,11 @@ async fn pick_evicts_a_transport_whose_h2_streams_lock_is_poisoned() {
 #[tokio::test]
 async fn concurrent_burst_past_peer_limit_opens_enough_connections() {
     let seen = Arc::new(Seen::default());
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial_to_server_with_limit(seen.clone(), 200, Some(100)),
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut tasks = Vec::new();
     for idx in 0..205usize {
@@ -694,10 +738,11 @@ async fn mid_flight_lower_peer_limit_opens_another_connection() {
             })
         })
     };
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let first = client.dial(&Default::default()).await.unwrap();
     let second = client.dial(&Default::default()).await.unwrap();
@@ -706,12 +751,12 @@ async fn mid_flight_lower_peer_limit_opens_another_connection() {
     lower.notify_one();
     lowered.notified().await;
     for _ in 0..40 {
-        if lock(&client.pool)[0].peer_max_streams() == 2 {
+        if !lock(&client.pool)[0].has_capacity() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(lock(&client.pool)[0].peer_max_streams(), 2);
+    assert!(!lock(&client.pool)[0].has_capacity());
 
     let mut third = tokio::time::timeout(Duration::from_secs(2), client.dial(&Default::default()))
         .await
@@ -733,10 +778,11 @@ async fn cancelled_dial_releases_reserved_stream_count() {
             std::future::pending::<io::Result<BoxStream>>().await
         })
     });
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         opts(),
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let pending = {
         let client = client.clone();
@@ -758,13 +804,14 @@ async fn the_ping_interval_runs_from_the_last_frame_read() {
         let near = lock(&near).take();
         Box::pin(async move { Ok(Box::new(near.expect("one dial")) as BoxStream) })
     });
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         GrpcOptions {
             ping_interval: 30,
             ..opts()
         },
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let _conn = client.dial(&Default::default()).await.unwrap();
     assert_eq!(peer.await.unwrap(), (32, 47));

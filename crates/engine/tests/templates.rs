@@ -1,13 +1,11 @@
 //! A profile's template keys, such as `rule-anchor:` holding `domain: &domain {...}`, warn of
-//! nothing on each way a host hands the profile to the core.
+//! nothing on each way the profile reaches the core.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use concord_common::{CoreEvent, EventSink};
-use concord_engine::{Engine, EngineConfig, SetupRequest, ops};
+use concord_engine::{Engine, EngineConfig, ProfileSource, SetupRequest, ops};
 use concord_platform::{CallerScope, NativePlatform};
-use serde_json::Value;
 
 const PROFILE: &str = "\
 rule-anchor:
@@ -50,13 +48,10 @@ fn names_a_template(text: &str) -> bool {
     TEMPLATES.iter().any(|template| text.contains(template))
 }
 
-async fn applied(engine: &Arc<Engine>, base: Option<(String, String)>) -> Vec<String> {
+async fn applied(engine: &Arc<Engine>, source: ProfileSource) -> Vec<String> {
     engine
-        .setup(SetupRequest {
-            source: match base {
-                Some((path, overlay)) => concord_engine::ProfileSource::Merged { path, overlay },
-                None => concord_engine::ProfileSource::Working,
-            },
+        .host_setup(SetupRequest {
+            source,
             selected: Default::default(),
             options: Default::default(),
         })
@@ -67,18 +62,6 @@ async fn applied(engine: &Arc<Engine>, base: Option<(String, String)>) -> Vec<St
         .iter()
         .map(|w| w.path().to_string())
         .collect()
-}
-
-/// What `config.read` gives a host, which the host writes back whole after a script.
-async fn read_whole(profile: &Path) -> Value {
-    let mut config = ops::read_config(CallerScope::Standalone, profile.display().to_string())
-        .await
-        .unwrap();
-    let map = config.as_object_mut().unwrap();
-    let rules = map.remove("rule").unwrap();
-    map.insert("rules".into(), rules);
-    map.insert("mixed-port".into(), 0.into());
-    config
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -93,44 +76,24 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
         .unwrap();
     assert!(checked.is_empty(), "-t warns: {checked:?}");
 
-    let whole = read_whole(&profile).await;
-    assert!(!names_a_template(&whole.to_string()), "{whole}");
-
     let base = concord_config::profile_base(PROFILE.as_bytes(), None).unwrap();
-    let mut overlay = base.config.as_object().cloned().unwrap();
-    overlay.remove("rule");
-    overlay.insert("rules".into(), Value::Array(Vec::new()));
-    overlay.insert("mixed-port".into(), 0.into());
-    let overlay = Value::Object(overlay).to_string();
-    assert!(!names_a_template(&overlay), "{overlay}");
+    let inspected = base.config.to_string();
+    assert!(!names_a_template(&inspected), "{inspected}");
 
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     engine
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    let config = home.path().join("config.yaml");
 
-    let warned = applied(&engine, Some((path, overlay))).await;
-    assert!(
-        warned.is_empty(),
-        "an apply over the profile warns: {warned:?}"
-    );
-    let written = std::fs::read_to_string(&config).unwrap();
-    assert!(!names_a_template(&written), "{written}");
-    let warned = applied(&engine, None).await;
-    assert!(warned.is_empty(), "a resume warns: {warned:?}");
-
-    std::fs::write(&config, whole.to_string()).unwrap();
-    let warned = applied(&engine, None).await;
-    assert!(
-        warned.is_empty(),
-        "the config a script returned warns: {warned:?}"
-    );
+    let warned = applied(&engine, ProfileSource::Whole { path, sha256: None }).await;
+    assert!(warned.is_empty(), "a host's apply warns: {warned:?}");
+    let warned = applied(&engine, ProfileSource::Replay { legacy: None }).await;
+    assert!(warned.is_empty(), "a replay warns: {warned:?}");
 
     engine.shutdown().await;
 }

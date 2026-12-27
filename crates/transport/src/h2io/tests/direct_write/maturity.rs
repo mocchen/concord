@@ -151,7 +151,9 @@ async fn abandoned_pending_write_does_not_stall_control_sibling_or_closing() {
         let _ = drain1.await;
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let (r1, s1) = sender
@@ -245,7 +247,9 @@ async fn read_half_connection_reset_propagates_error_and_closes_write_half() {
     });
 
     let server = echo_server(server_io);
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let mut conn = Box::pin(conn);
     let driver = tokio::spawn(async move {
         let result = (&mut conn).await;
@@ -325,14 +329,16 @@ async fn drive_periodic_ping_timeout_drops_connection_and_sends_fin() {
     });
 
     let tasks = Tasks::current(Default::default(), Default::default());
-    let (sender, activity) = spawn_handshake(
-        &client_builder(),
-        Box::new(near),
-        &tasks,
-        Some(Duration::from_secs(10)),
-    )
-    .await
-    .unwrap();
+    let (sender, activity) = parts(
+        spawn_handshake(
+            &client_builder_within(None),
+            Box::new(near),
+            &tasks,
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap(),
+    );
 
     // Sleep under paused time so `drive` registers and fires its 10s idle timer (sending PING)
     // and then hits the 15s PONG timeout deterministically.
@@ -360,9 +366,11 @@ async fn mt_drop_wakes_active_flush_and_queued_writers_without_sleep() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = echo_server(server_io);
     let tasks = Tasks::current(Default::default(), Default::default());
-    let (sender, activity) = checked_handshake(&client_builder(), client_io, &tasks)
-        .await
-        .unwrap();
+    let (sender, activity) = parts(
+        checked_handshake(&client_builder_within(None), client_io, &tasks)
+            .await
+            .unwrap(),
+    );
 
     let (r1, s1) = sender
         .clone()
@@ -424,7 +432,9 @@ async fn mt_drop_wakes_active_flush_and_queued_writers_without_sleep() {
 async fn mt_write_io_error_reaches_driver_with_real_error_kind() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = echo_server(server_io);
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let (resp, send) = sender
@@ -512,7 +522,9 @@ async fn mt_protocol_error_records_conn_error_before_waking_writers() {
         seen
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (_resp, mut send) = sender
         .clone()
@@ -652,7 +664,7 @@ async fn remote_error_goaway_below_in_flight_stream_fails_rejected_and_finishes_
         }
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), Box::new(near))
+    let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     let driver = tokio::spawn(conn);
@@ -720,7 +732,9 @@ async fn two_hundred_concurrent_streams_drop_and_reset_cleanly() {
         }
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     // Wait for server SETTINGS(max_concurrent_streams = 256) by completing 1 probe stream.
@@ -777,7 +791,9 @@ async fn two_hundred_concurrent_streams_drop_and_reset_cleanly() {
 async fn async_write_replace_buffer_after_pending_and_empty_write_in_flight() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = echo_server(server_io);
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     // 1. Slice `AsyncWrite::poll_write` contract.
@@ -930,7 +946,9 @@ async fn poisoned_direct_writer(sibling_first: bool) {
         rest
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let (_resp1, mut send1) = sender
         .clone()
         .ready()
@@ -1020,7 +1038,9 @@ async fn poll_shutdown_waits_for_in_flight_eos_during_closing_and_returns_ok() {
         let _ = drain.await;
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (resp, send) = sender
         .clone()
@@ -1090,7 +1110,9 @@ async fn split_without_half_close_drop_mid_flush_still_sends_padded_reset() {
         frames
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (resp, send) = sender
         .clone()
@@ -1151,7 +1173,9 @@ async fn abandoned_queued_write_waiter_does_not_stall_following_sibling_when_con
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = echo_server(server_io);
 
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let open_body = |sender: h2::client::SendRequest<Bytes>| async move {
@@ -1226,7 +1250,9 @@ async fn an_accepted_frame_is_reported_written_when_its_write_fails_at_once() {
     for owned in [false, true] {
         let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
         let server = echo_server(server_io);
-        let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+        let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+            .await
+            .unwrap();
         let driver = tokio::spawn(conn);
         let (resp, send) = sender
             .clone()
@@ -1298,7 +1324,9 @@ async fn a_failed_plain_shutdown_does_not_succeed_on_retry() {
 async fn a_split_shutdown_that_lost_its_eos_keeps_failing() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = echo_server(server_io);
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (resp, send) = sender
         .clone()
@@ -1344,7 +1372,7 @@ async fn split_direct_writes_stop_at_either_send_window() {
                 held.push((request, send.unwrap()));
             }
         });
-        let (sender, conn) = handshake_split(&client_builder(), Box::new(client_io))
+        let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(client_io))
             .await
             .unwrap();
         let driver = tokio::spawn(conn);

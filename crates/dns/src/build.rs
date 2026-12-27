@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use concord_common::DnsMode;
+use concord_common::{Address, DnsMode};
 use concord_config::dns::{
     DnsConfig, EnhancedMode, FakeIpFilterMode, PolicyEntry, PolicyKey, Upstream, UpstreamScheme,
 };
 use concord_config::hosts::HostsConfig;
 
-use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient, host_port};
+use crate::client::{ClientRef, DisableTypes, EcsClient, NodeClient, Params, RcodeClient};
 use crate::dialer::{BoundListener, Connector, Shared, Via};
 use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
@@ -22,8 +22,9 @@ use crate::fakeip::{FakeIpPool, STORE_SIZE, STORED_SIZE};
 use crate::hosts::Hosts;
 use crate::matchers::{CidrSet, FilterRule, GeoFallback, Skipper, domain_matchers};
 use crate::plain::{PlainClient, Transport};
+use crate::resolver::cache_capacity;
 use crate::resolver::{Group, GroupParts, PolicyItem};
-use crate::system::{SystemClient, SystemServers};
+use crate::system::{SystemClient, SystemServers, udp_client};
 use crate::trie::{DomainSet, DomainTrie};
 use crate::{DnsError, DomainMatch, IpMatch, RuleEnv};
 
@@ -36,16 +37,17 @@ fn wrapper_only(key: &str) -> bool {
     ) || key.starts_with("disable-qtype-")
 }
 
-/// A client that could not be built, named by the transport the entry was read as: the entry
-/// itself may carry an access token in its path.
-fn unbuilt(scheme: &str, up: &Upstream, err: std::io::Error) -> DnsError {
-    let at = host_port(&up.host, up.port);
-    DnsError::config(format!("{scheme}://{at}: {err}"))
+fn unbuilt(up: &Upstream, err: std::io::Error) -> DnsError {
+    DnsError::config(format!("{}: {err}", up.text))
 }
 
 struct Builder<'a> {
     shared: Arc<Shared>,
-    system_client: ClientRef,
+    system: Arc<SystemServers>,
+    /// What the system client is built with, which the first entry that names it does.
+    fallback: Vec<ClientRef>,
+    any_empty: bool,
+    system_client: Option<ClientRef>,
     rules: &'a dyn RuleEnv,
     raw: HashMap<String, ClientRef>,
     all: Vec<ClientRef>,
@@ -56,25 +58,29 @@ struct Builder<'a> {
 impl<'a> Builder<'a> {
     fn new(config: &DnsConfig, deps: &'a ResolverDeps, system: Arc<SystemServers>) -> Self {
         let shared = Arc::new(Shared::of(deps));
-        let default_ns = if config.enable {
-            Vec::new()
-        } else {
-            FALLBACK_SYSTEM_SERVERS
-                .iter()
-                .filter_map(|text| text.parse::<SocketAddr>().ok())
-                .collect()
-        };
-        let system_client: ClientRef =
-            Arc::new(SystemClient::new(system, Arc::clone(&shared), default_ns));
+        let builtin = FALLBACK_SYSTEM_SERVERS.iter().filter(|_| !config.enable);
+        let addrs = builtin.filter_map(|text| text.parse::<SocketAddr>().ok());
         Self {
+            fallback: addrs.map(|addr| udp_client(&shared, addr)).collect(),
+            any_empty: !config.enable,
+            system,
+            system_client: None,
             shared,
-            system_client: Arc::clone(&system_client),
             rules: deps.rules.as_ref(),
             raw: HashMap::new(),
-            all: vec![system_client],
+            all: Vec::new(),
             bootstrap: None,
             prefer_h3: config.prefer_h3,
         }
+    }
+
+    fn system_client(&mut self) -> ClientRef {
+        let client = self.system_client.get_or_insert_with(|| {
+            let (system, shared) = (Arc::clone(&self.system), Arc::clone(&self.shared));
+            let fallback = self.fallback.clone();
+            Arc::new(SystemClient::new(system, shared, fallback, self.any_empty))
+        });
+        Arc::clone(client)
     }
 
     fn transport_key(up: &Upstream, via: &Via, bootstrap: bool) -> String {
@@ -104,19 +110,17 @@ impl<'a> Builder<'a> {
         let client: ClientRef = match &up.scheme {
             UpstreamScheme::Udp => Arc::new(PlainClient::new(
                 Transport::Udp,
-                up.host.clone(),
-                up.port,
+                Address::new(&up.host, up.port),
                 connector,
             )),
             UpstreamScheme::Tcp => Arc::new(PlainClient::new(
                 Transport::Tcp,
-                up.host.clone(),
-                up.port,
+                Address::new(&up.host, up.port),
                 connector,
             )),
             UpstreamScheme::Tls => Arc::new(
                 DotClient::new(up.host.clone(), up.port, connector, &params)
-                    .map_err(|err| unbuilt("tls", up, err))?,
+                    .map_err(|err| unbuilt(up, err))?,
             ),
             UpstreamScheme::Https | UpstreamScheme::Http => {
                 let secure = up.scheme == UpstreamScheme::Https;
@@ -126,8 +130,7 @@ impl<'a> Builder<'a> {
                     port: up.port,
                     path: up.path.clone(),
                 };
-                let scheme = target.scheme();
-                let failed = |err| unbuilt(scheme, up, err);
+                let failed = |err| unbuilt(up, err);
                 let h3_only = secure && params.is_true("h3");
                 let h3_target = || DohTarget {
                     secure,
@@ -148,11 +151,14 @@ impl<'a> Builder<'a> {
                     Arc::new(DohClient::new(target, connector, &params).map_err(failed)?)
                 }
             }
-            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
+            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => self.system_client(),
             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
+            UpstreamScheme::EasyTier => {
+                Arc::new(NodeClient::new(&up.host, Arc::clone(&self.shared)))
+            }
             UpstreamScheme::Quic => Arc::new(
                 DoqClient::new(up.host.clone(), up.port, connector, &params)
-                    .map_err(|err| unbuilt("quic", up, err))?,
+                    .map_err(|err| unbuilt(up, err))?,
             ),
         };
         self.raw.insert(key, Arc::clone(&client));
@@ -175,6 +181,16 @@ impl<'a> Builder<'a> {
         list.iter()
             .map(|up| self.client(up, respect_rules))
             .collect()
+    }
+
+    /// The clients of `default-nameserver`. The system client is built with those that are
+    /// not itself.
+    fn default_clients(&mut self, list: &[Upstream]) -> Result<Vec<ClientRef>, DnsError> {
+        let system =
+            |up: &Upstream| matches!(up.scheme, UpstreamScheme::System | UpstreamScheme::Dhcp(_));
+        let own: Vec<Upstream> = list.iter().filter(|up| !system(up)).cloned().collect();
+        self.fallback = self.clients(&own, false)?;
+        self.clients(list, false)
     }
 
     fn policy(
@@ -225,12 +241,10 @@ fn fallback_filters(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Filters, 
             "DNS fallback-filter.geoip is on without a geoip-code; the GeoIP filter is skipped"
         );
     } else if source.geoip {
-        let lookup = rules.geoip().map_err(|err| {
+        let country = rules.geoip(&source.geoip_code).map_err(|err| {
             DnsError::rule(format!("load GeoIP dns fallback filter error, {err}"), err)
         })?;
-        filters
-            .ip
-            .push(Arc::new(GeoFallback::new(lookup, &source.geoip_code)));
+        filters.ip.push(Arc::new(GeoFallback { country }));
     }
     if !source.ipcidr.is_empty() {
         filters
@@ -299,6 +313,7 @@ fn enhancer(
             enhancer.mode = DnsMode::FakeIp;
             enhancer.skipper = Some(skipper(config, rules)?);
             enhancer.fake_ttl = config.fake_ip_ttl.max(1);
+            enhancer.map_answers = !config.fake_ip_disable_mapping;
             let old4 = previous.and_then(|old| old.enhancer.pool4.as_ref());
             let old6 = previous.and_then(|old| old.enhancer.pool6.as_ref());
             let (v4, v6) = config
@@ -309,6 +324,34 @@ fn enhancer(
         }
     }
     Ok(enhancer.with_mapping())
+}
+
+enum Role<'a> {
+    Serving {
+        previous: Option<&'a Resolver>,
+        own: Option<Arc<Resolver>>,
+    },
+    /// The joined network's own lookups, which want real addresses and serve no client.
+    OwnLookups(Option<BoundListener>),
+}
+
+type Settled = (Enhancer, Option<Arc<Resolver>>, Option<BoundListener>);
+
+impl Role<'_> {
+    fn settle(
+        self,
+        config: &DnsConfig,
+        ipv6: bool,
+        stored: bool,
+        rules: &dyn RuleEnv,
+    ) -> Result<Settled, DnsError> {
+        Ok(match self {
+            Role::Serving { previous, own } => {
+                (enhancer(config, ipv6, stored, rules, previous)?, own, None)
+            }
+            Role::OwnLookups(listener) => (Enhancer::plain(config.use_hosts, ipv6), None, listener),
+        })
+    }
 }
 
 impl Resolver {
@@ -337,23 +380,20 @@ impl Resolver {
                 let own = deps.for_own_lookups();
                 let listener = bound.filter(|_| config.enhanced_mode == EnhancedMode::FakeIp);
                 let system = system.clone();
-                Some(Self::assemble(
-                    config, hosts, own, None, system, None, listener,
-                )?)
+                let role = Role::OwnLookups(listener);
+                Some(Self::assemble(config, hosts, own, system, role)?)
             }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own, system, previous, None)
+        Self::assemble(config, hosts, deps, system, Role::Serving { previous, own })
     }
 
     fn assemble(
         config: &DnsConfig,
         hosts: &HostsConfig,
         deps: ResolverDeps,
-        own: Option<Arc<Self>>,
         system: Arc<SystemServers>,
-        previous: Option<&Resolver>,
-        listener: Option<BoundListener>,
+        role: Role<'_>,
     ) -> Result<Arc<Self>, DnsError> {
         let mut builder = Builder::new(config, &deps, system.clone());
         let tasks = builder.shared.tasks.clone();
@@ -367,7 +407,7 @@ impl Resolver {
                 fallback_lazy: lazy,
                 policy: Arc::new(policy),
                 cache_algorithm: config.cache_algorithm,
-                cache_size: config.cache_max_size,
+                cache_size: cache_capacity(config.cache_max_size, deps.cache_entries),
                 ipv6_timeout: timeout,
                 tasks: tasks.clone(),
             };
@@ -383,11 +423,11 @@ impl Resolver {
 
         let ipv6 = config.ipv6 && deps.ipv6;
         let rules = deps.rules.as_ref();
-        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
+        let (enhancer, own, listener) = role.settle(config, ipv6, deps.store_fake_ip, rules)?;
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
 
         if !config.enable {
-            let main = plain(vec![Arc::clone(&builder.system_client)]);
+            let main = plain(vec![builder.system_client()]);
             return Ok(Arc::new(Resolver {
                 default: Arc::clone(&main),
                 main,
@@ -405,8 +445,7 @@ impl Resolver {
             }));
         }
 
-        let default_clients = builder.clients(&config.default_nameserver, false)?;
-        let default = plain(default_clients);
+        let default = plain(builder.default_clients(&config.default_nameserver)?);
         builder.bootstrap = Some(Arc::clone(&default));
 
         let respect = config.respect_rules;

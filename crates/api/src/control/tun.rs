@@ -61,13 +61,12 @@ impl Control {
                 }
             }
         }
-        self.refresh();
         Ok(Empty {})
     }
 
     pub(super) async fn tun_stop(&self, _params: Empty) -> Result<Empty, ApiError> {
         self.require_initialized()?;
-        if self.engine.is_android() {
+        if self.engine.host().platform.host_owns_tun() {
             #[cfg(unix)]
             {
                 self.fds.clear();
@@ -77,7 +76,6 @@ impl Control {
             self.require_configured()?;
             self.engine.disable_tun().await.map_err(core_error)?;
         }
-        self.refresh();
         Ok(Empty {})
     }
 }

@@ -37,11 +37,22 @@ struct Rig {
     _dir: tempfile::TempDir,
 }
 
+/// The home's `config.yaml`, applied whole.
+fn whole(home: &std::path::Path) -> ConfigApplyParams {
+    ConfigApplyParams {
+        source: ApplySource::Whole {
+            sha256: None,
+            path: home.join("config.yaml").to_str().unwrap().into(),
+            setup: Default::default(),
+        },
+    }
+}
+
 fn parts() -> (Arc<Control>, Arc<Engine>, Arc<EventBus>) {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let control = Control::new(engine.clone(), bus.clone(), ControlOptions::default());
@@ -74,13 +85,20 @@ impl Rig {
     }
 
     async fn apply(&self) -> Result<ConfigApplyResult, ApiError> {
-        self.control
-            .config_apply(ConfigApplyParams::default())
-            .await
+        self.control.config_apply(whole(&self.home)).await
     }
 
-    async fn apply_with(&self, params: ConfigApplyParams) -> Result<ConfigApplyResult, ApiError> {
-        self.control.config_apply(params).await
+    /// `config.yaml` applied whole with `setup`.
+    async fn apply_with(&self, setup: ApplySetup) -> Result<ConfigApplyResult, ApiError> {
+        let path = self.home.join("config.yaml").to_str().unwrap().to_string();
+        let source = ApplySource::Whole {
+            path,
+            sha256: None,
+            setup,
+        };
+        self.control
+            .config_apply(ConfigApplyParams { source })
+            .await
     }
 
     async fn groups(&self) -> ProxyGroups {
@@ -149,7 +167,7 @@ fn rejected(error: &ApiError) -> bool {
 async fn a_rejected_profile_is_rejected_with_a_fallback_and_the_core_keeps_running() {
     let rig = Rig::new().await;
     rig.write_config("rules:\n  - NOT-A-RULE,x,DIRECT\n");
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let error = rig.apply().await.unwrap_err();
 
@@ -200,7 +218,7 @@ async fn a_rejected_profile_is_rejected_with_a_fallback_and_the_core_keeps_runni
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_general_is_not_fell_back_before_first_apply_or_after_valid_apply() {
     let rig = Rig::new().await;
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let before = rig
         .control
@@ -233,7 +251,9 @@ async fn config_general_is_not_fell_back_before_first_apply_or_after_valid_apply
 async fn calls_that_need_an_earlier_step_answer_conflict_with_the_state_they_need() {
     let (control, engine, _bus) = parts();
 
-    let apply = control.config_apply(ConfigApplyParams::default()).await;
+    let apply = control
+        .config_apply(whole(std::path::Path::new("/nowhere")))
+        .await;
     let error = apply.unwrap_err();
     assert_eq!(
         error.data,
@@ -267,13 +287,13 @@ async fn options_take_effect_before_the_profile_is_read() {
     rig.write_config("rules:\n  - NOT-A-RULE,x,DIRECT\n");
 
     let error = rig
-        .apply_with(ConfigApplyParams {
+        .apply_with(ApplySetup {
             options: Options {
                 test_url: "http://127.0.0.1:1/probe".into(),
                 delay_test_timeout: 1500,
                 ..Options::default()
             },
-            ..ConfigApplyParams::default()
+            ..ApplySetup::default()
         })
         .await
         .unwrap_err();
@@ -299,12 +319,12 @@ async fn padded_host_defaults_share_one_history_and_live_updates_wait_for_apply_
     let first = "http://127.0.0.1:1/first";
     let second = "http://127.0.0.1:1/second";
     rig.write_config("proxies: [{name: n, type: direct}]\nproxy-groups: [{name: G, type: url-test, proxies: [n]}]\n");
-    rig.apply_with(ConfigApplyParams {
+    rig.apply_with(ApplySetup {
         options: Options {
             test_url: format!("  {first}\t"),
             ..Options::default()
         },
-        ..ConfigApplyParams::default()
+        ..ApplySetup::default()
     })
     .await
     .unwrap();
@@ -390,54 +410,86 @@ async fn a_new_apply_cancels_the_old_check_and_starts_the_new_plan() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_apply_with_a_profile_and_a_json_overlay_leaves_a_config_that_loads_alone() {
+async fn an_apply_leaves_a_config_that_loads_alone() {
     let rig = Rig::new().await;
     std::fs::write(
         rig.home.join("profile.yaml"),
-        "&base proxies:\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1}\nrules:\n  - MATCH,DIRECT\n",
+        "mode: global\n&base proxies:\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1}\nrules:\n  - DOMAIN,first.test,DIRECT\n  - MATCH,DIRECT\n",
     )
     .unwrap();
 
-    rig.apply_with(ConfigApplyParams {
-        profile: Some(rig.profile("profile.yaml")),
-        overlay: Some(json!({"mode": "global", "rules": ["DOMAIN,first.test,DIRECT"]})),
-        ..ConfigApplyParams::default()
-    })
-    .await
-    .unwrap();
-
-    let read = rig
-        .control
-        .config_read(ConfigReadParams {
-            profile: rig.profile("config.yaml"),
-            output: Output::default(),
+    rig.control
+        .config_apply(ConfigApplyParams {
+            source: ApplySource::Whole {
+                sha256: None,
+                path: rig.profile("profile.yaml").path,
+                setup: ApplySetup::default(),
+            },
         })
         .await
         .unwrap();
-    let config = read.config.unwrap();
-    assert_eq!(config["mode"], "global", "{config}");
-    assert_eq!(config["rules"][0], "DOMAIN,first.test,DIRECT");
-    assert_eq!(config["rules"][1], "MATCH,DIRECT");
-    assert!(config.get("rule").is_none(), "the mihomo key is renamed");
-    assert_eq!(config["proxies"][0]["name"], "a");
+
+    assert!(
+        !rig.home.join("config.yaml").exists(),
+        "a host's apply is saved, not written as the working profile"
+    );
     let leftovers: Vec<String> = std::fs::read_dir(&rig.home)
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.contains("tmp") || name.starts_with('.'))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-
-    let overlay_alone = rig
-        .apply_with(ConfigApplyParams {
-            overlay: Some(json!({})),
-            ..ConfigApplyParams::default()
+    // What was saved loads alone: a core started on the home runs it with nothing else.
+    let (control, _engine, _bus) = parts();
+    control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
         })
         .await
-        .unwrap_err();
-    assert!(matches!(
-        overlay_alone.data,
-        ErrorData::InvalidParams { .. }
-    ));
+        .unwrap();
+    let replay = ConfigApplyParams {
+        source: ApplySource::Replay(ReplaySource::default()),
+    };
+    control.config_apply(replay).await.unwrap();
+    let general = control.config_general(Empty {}).await.unwrap();
+    assert_eq!(general.mode, TunnelMode::Global);
+    let rules = control.rule_list(Empty {}).await.unwrap().rules;
+    let kinds: Vec<_> = rules
+        .iter()
+        .map(|rule| (rule.kind.as_str(), rule.payload.as_str()))
+        .collect();
+    assert_eq!(
+        kinds[..2],
+        [("Domain", "first.test"), ("Match", "")],
+        "{kinds:?}"
+    );
+    let groups = control.proxy_groups(Empty {}).await.unwrap();
+    assert!(groups.nodes.iter().any(|node| node.name == "a"));
+    control.shutdown().await;
+
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_with_a_wrongly_typed_key_is_rejected_when_it_is_read() {
+    let rig = Rig::new().await;
+    let read = |switch: &str| {
+        std::fs::write(
+            rig.home.join("update.yaml"),
+            format!(
+                "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n  prefer-h3: {switch}\nrules: ['MATCH,DIRECT']\n"
+            ),
+        )
+        .unwrap();
+        rig.control.config_validate(ConfigValidateParams {
+            profile: rig.profile("update.yaml"),
+        })
+    };
+
+    assert!(read("true").await.unwrap().issues.is_empty());
+    let issues = read("[]").await.unwrap().issues;
+    assert!(issues[0].message.contains("dns.prefer-h3"), "{issues:?}");
     rig.finish().await;
 }
 
@@ -452,42 +504,39 @@ async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_ho
     }
     text.push_str("  - MATCH,DIRECT\n");
     std::fs::write(rig.home.join("big.yaml"), &text).unwrap();
-    let read = |output| ConfigReadParams {
+    let read = |output| ConfigDecryptParams {
         profile: rig.profile("big.yaml"),
+        key: String::new(),
         output,
     };
 
     let inline = rig
         .control
-        .config_read(read(Output::default()))
+        .config_decrypt(read(Output::default()))
         .await
         .unwrap();
-    assert_eq!(
-        inline.config.unwrap()["rules"].as_array().unwrap().len(),
-        40_001
-    );
+    assert_eq!(inline.text.as_deref(), Some(text.as_str()));
     assert!(inline.file.is_none() && inline.size.is_none());
 
-    let target = rig.home.join("out").join("big.json");
+    let target = rig.home.join("out").join("big.yaml");
     let written = rig
         .control
-        .config_read(read(Output::File {
+        .config_decrypt(read(Output::File {
             file: target.to_str().unwrap().into(),
         }))
         .await
         .unwrap();
-    assert!(written.config.is_none());
+    assert!(written.text.is_none());
     assert_eq!(written.file.as_deref(), target.to_str());
     let bytes = std::fs::read(&target).unwrap();
     assert_eq!(written.size, Some(bytes.len() as u64));
-    let stored: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(stored["mode"], "rule");
+    assert_eq!(bytes, text.as_bytes());
 
     let outside = rig
         .control
-        .config_read(read(Output::File {
+        .config_decrypt(read(Output::File {
             file: std::env::temp_dir()
-                .join("concord-outside.json")
+                .join("concord-outside.yaml")
                 .to_str()
                 .unwrap()
                 .into(),
@@ -501,17 +550,6 @@ async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_ho
         },
         "{outside:?}"
     );
-
-    let built = rig
-        .control
-        .profile_build(ProfileBuildParams {
-            profile: rig.profile("big.yaml"),
-            overlay: json!({"mode": "global"}),
-            output: Output::default(),
-        })
-        .await
-        .unwrap();
-    assert!(built.text.unwrap().contains("mode: global"));
     rig.finish().await;
 }
 
@@ -526,6 +564,7 @@ async fn a_rule_set_that_does_not_compile_names_its_reason() {
         .rule_set_compile(RuleSetCompileParams {
             name: "broken.mrs".to_string(),
             url: None,
+            refuse_empty: false,
         })
         .await
         .unwrap_err();
@@ -541,9 +580,8 @@ async fn a_missing_file_is_not_found_and_not_a_bare_message() {
     let rig = Rig::new().await;
     let error = rig
         .control
-        .config_read(ConfigReadParams {
+        .profile_inspect(ProfileParams {
             profile: rig.profile("absent.yaml"),
-            output: Output::default(),
         })
         .await
         .unwrap_err();
@@ -569,8 +607,8 @@ async fn a_selection_is_answered_while_an_apply_is_still_applying() {
          rules:\n  - GEOIP,CN,DIRECT\n  - MATCH,G\n"
     ));
     let control = rig.control.clone();
-    let applying =
-        tokio::spawn(async move { control.config_apply(ConfigApplyParams::default()).await });
+    let params = whole(&rig.home);
+    let applying = tokio::spawn(async move { control.config_apply(params).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!applying.is_finished(), "the apply answered early");
 
@@ -599,12 +637,12 @@ async fn a_selection_for_a_gone_member_is_kept_in_the_map_and_refused_as_a_pick(
          rules:\n  - MATCH,G\n",
     );
 
-    rig.apply_with(ConfigApplyParams {
+    rig.apply_with(ApplySetup {
         selection: [("G", "gone"), ("Ghost", "DIRECT")]
             .into_iter()
             .map(|(group, proxy)| (group.to_string(), proxy.to_string()))
             .collect(),
-        ..ConfigApplyParams::default()
+        ..ApplySetup::default()
     })
     .await
     .unwrap();
@@ -709,7 +747,7 @@ async fn engine_start_opens_the_port_and_an_apply_alone_does_not() {
             .is_err()
     );
 
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     assert!(
         TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
@@ -717,6 +755,23 @@ async fn engine_start_opens_the_port_and_an_apply_alone_does_not() {
     );
 
     rig.control.engine_stop(Empty::default()).await.unwrap();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_refuses_a_system_proxy_other_machines_could_reach() {
+    let rig = Rig::new().await;
+    for address in ["0.0.0.0:1", "192.0.2.1:7890", "127.0.0.1:0"] {
+        let params = EngineStartParams {
+            system_proxy: Some(address.to_owned()),
+        };
+        let error = rig.control.engine_start(params).await.unwrap_err();
+        assert!(
+            matches!(error.data, ErrorData::InvalidParams { .. }),
+            "{address}: {error:?}"
+        );
+        assert!(!rig.engine.is_running(), "{address}");
+    }
     rig.finish().await;
 }
 
@@ -736,7 +791,7 @@ async fn a_port_that_cannot_be_bound_is_a_fault_in_the_engine_state_until_it_bin
         .unwrap();
     assert!(watch.snapshot.unwrap().faults.is_empty());
 
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let status = next(&mut watch.events).await;
     assert_eq!(status.state, EngineState::Running);
     let [fault] = status.faults.as_slice() else {
@@ -760,6 +815,37 @@ async fn a_port_that_cannot_be_bound_is_a_fault_in_the_engine_state_until_it_bin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_leaves_its_faults_for_the_host_to_read_and_a_shutdown_clears_them() {
+    let rig = Rig::new().await;
+    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    let dns = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dns_address = dns.local_addr().unwrap().to_string();
+    rig.write_config(&format!(
+        "dns:\n  enable: true\n  listen: {dns_address}\n  nameserver: [127.0.0.1]\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    let params = EngineStartParams {
+        system_proxy: Some(address.clone()),
+    };
+    rig.control.engine_start(params).await.unwrap();
+
+    let state = async || {
+        let params = EngineStateParams::default();
+        let watch = rig.control.engine_state(params).await.unwrap();
+        watch.snapshot.unwrap()
+    };
+    let faults = state().await.faults;
+    let named = |address: &str| faults.iter().any(|fault| fault.address == address);
+    assert_eq!(faults.len(), 2, "{faults:?}");
+    assert!(named(&address) && named(&dns_address), "{faults:?}");
+
+    rig.control.shutdown().await;
+    let left = state().await.faults;
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_engine_state_names_the_profile_listener_that_cannot_be_bound() {
     let rig = Rig::new().await;
     let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -768,7 +854,7 @@ async fn the_engine_state_names_the_profile_listener_that_cannot_be_bound() {
         "listeners:\n  - {{name: busy, type: socks, listen: 127.0.0.1, port: {port}}}\nrules:\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let watch = rig
         .control
         .engine_state(EngineStateParams::default())
@@ -810,12 +896,9 @@ async fn the_engine_state_stream_reports_each_step_the_core_takes() {
         EngineState::Initialized
     );
     std::fs::write(dir.path().join("config.yaml"), "rules:\n  - MATCH,DIRECT\n").unwrap();
-    control
-        .config_apply(ConfigApplyParams::default())
-        .await
-        .unwrap();
+    control.config_apply(whole(dir.path())).await.unwrap();
     assert_eq!(next(&mut watch.events).await.state, EngineState::Configured);
-    control.engine_start(Empty::default()).await.unwrap();
+    control.engine_start(Default::default()).await.unwrap();
     assert_eq!(next(&mut watch.events).await.state, EngineState::Running);
     control.engine_stop(Empty::default()).await.unwrap();
     assert_eq!(next(&mut watch.events).await.state, EngineState::Configured);
@@ -825,12 +908,7 @@ async fn the_engine_state_stream_reports_each_step_the_core_takes() {
         "rules:\n  - NOPE,x,DIRECT\n",
     )
     .unwrap();
-    assert!(
-        control
-            .config_apply(ConfigApplyParams::default())
-            .await
-            .is_err()
-    );
+    assert!(control.config_apply(whole(dir.path())).await.is_err());
     control.shutdown().await;
     assert_eq!(next(&mut watch.events).await.state, EngineState::Created);
 }
@@ -1170,18 +1248,18 @@ async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
         "mixed-port: {mixed}\nauthentication:\n  - user:pass\nrules:\n  - MATCH,DIRECT\n"
     ));
     let controller = format!("127.0.0.1:{}", port_to_bind_later());
-    rig.apply_with(ConfigApplyParams {
+    rig.apply_with(ApplySetup {
         host: Some(HostSettings {
             external_controller: Some(controller.clone()),
             secret: Some("s3cret".into()),
             host_credential: Some("host:key".into()),
             ..HostSettings::default()
         }),
-        ..ConfigApplyParams::default()
+        ..ApplySetup::default()
     })
     .await
     .unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let settings = rig.control.external_controller().borrow().clone();
     assert_eq!(
@@ -1195,43 +1273,32 @@ async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
             .starts_with("HTTP/1.1 200")
     );
 
-    let refused = rig
-        .apply_with(ConfigApplyParams {
-            overlay: Some(serde_json::from_str("{}").unwrap()),
-            host: Some(HostSettings {
-                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
-                host_credential: Some("host:guess".into()),
-                ..HostSettings::default()
-            }),
-            ..ConfigApplyParams::default()
-        })
-        .await;
-    assert!(refused.is_err(), "an overlay needs its profile");
     let profile = rig.home.join("profile.yaml");
     std::fs::write(
         &profile,
-        format!("mixed-port: {mixed}\nrules:\n  - MATCH,DIRECT\n"),
+        format!("mixed-port: {mixed}\nrules: not a list\n"),
     )
     .unwrap();
+    let setup = ApplySetup {
+        host: Some(HostSettings {
+            external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
+            secret: Some("guessed".into()),
+            host_credential: Some("host:guess".into()),
+            ..HostSettings::default()
+        }),
+        ..ApplySetup::default()
+    };
     let fell_back = rig
-        .apply_with(ConfigApplyParams {
-            profile: Some(ProfileRef {
+        .control
+        .config_apply(ConfigApplyParams {
+            source: ApplySource::Whole {
+                sha256: None,
                 path: profile.to_str().unwrap().to_string(),
-            }),
-            overlay: Some(serde_json::from_str(r#"{"rules": "not a list"}"#).unwrap()),
-            host: Some(HostSettings {
-                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
-                secret: Some("guessed".into()),
-                host_credential: Some("host:guess".into()),
-                ..HostSettings::default()
-            }),
-            ..ConfigApplyParams::default()
+                setup,
+            },
         })
         .await;
-    assert!(
-        fell_back.is_err(),
-        "the overlay cannot merge into the profile"
-    );
+    assert!(fell_back.is_err(), "the profile does not load");
 
     rig.apply().await.unwrap();
     assert_eq!(
@@ -1297,6 +1364,50 @@ async fn a_patch_that_moves_the_mode_moves_the_route_stamp() {
 
     let moved = next(&mut route.events).await;
     assert!(moved.version > before.version);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_patch_whose_request_goes_away_still_takes_its_controller_settings() {
+    let rig = Rig::new().await;
+    rig.write_config("rules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    let before = rig.control.config_general(Empty::default()).await.unwrap();
+    let mut settings = rig.control.external_controller();
+    settings.borrow_and_update();
+
+    let address = format!("127.0.0.1:{}", port_to_bind_later());
+    let mut request = Box::pin(rig.control.config_patch(ConfigPatchParams {
+        mode: Some(TunnelMode::Global),
+        external_controller: Some(address.clone()),
+        secret: Some("s3cret".into()),
+        external_controller_cors: Some(ControllerCorsPatch {
+            allow_origins: Some(vec!["https://a.test".into()]),
+            allow_private_network: Some(false),
+        }),
+        ..ConfigPatchParams::default()
+    }));
+    // On one thread the commit this poll hands over has not run when the request goes away.
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(request.as_mut(), cx))
+    })
+    .await;
+    assert!(first_poll.is_pending());
+    drop(request);
+    assert!(!settings.has_changed().unwrap());
+
+    timeout(PATIENCE, settings.changed())
+        .await
+        .expect("the settings went with the request")
+        .unwrap();
+    let taken = settings.borrow().clone();
+    assert_eq!(taken.address, address);
+    assert_eq!(taken.secret, "s3cret");
+    assert_eq!(taken.cors.allow_origins, ["https://a.test"]);
+    assert!(!taken.cors.allow_private_network);
+    let after = rig.control.config_general(Empty::default()).await.unwrap();
+    assert_eq!(after.mode, TunnelMode::Global);
+    assert_eq!(after.seq, before.seq + 1);
     rig.finish().await;
 }
 
@@ -1422,7 +1533,7 @@ async fn a_changes_only_traffic_stream_is_quiet_when_idle_and_sends_the_return_t
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let target_port = echo_target().await;
     let mut stream = through_the_proxy(proxy, target_port).await;
     let quiet = Duration::from_millis(450);
@@ -1508,7 +1619,7 @@ async fn connections_arrive_as_a_snapshot_then_opens_counters_and_closes() {
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let target_port = echo_target().await;
 
     let mut first = through_the_proxy(proxy, target_port).await;
@@ -1587,12 +1698,60 @@ async fn connections_arrive_as_a_snapshot_then_opens_counters_and_closes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_interface_update_closes_even_flows_reopened_after_the_previous_reset() {
+    async fn echo(streams: &mut [TcpStream]) {
+        for stream in streams {
+            stream.write_all(b"ok").await.unwrap();
+            let mut reply = [0; 2];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ok");
+        }
+    }
+
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
+    let target = echo_target().await;
+    let update = |params| {
+        rig.control
+            .network_update(serde_json::from_value(params).unwrap())
+    };
+
+    timeout(PATIENCE, async {
+        for dns in ["192.0.2.54:53", "192.0.2.53:53"] {
+            let mut streams = [
+                through_the_proxy(proxy, target).await,
+                through_the_proxy(proxy, target).await,
+            ];
+            echo(&mut streams).await;
+            let live = rig.engine.connections();
+            assert_eq!(live.len(), 2);
+            update(json!({ "dnsServers": [dns] })).await.unwrap();
+            echo(&mut streams).await;
+            assert!(live.iter().all(|record| !record.is_closed()));
+
+            update(json!({ "interfaceChanged": true })).await.unwrap();
+            assert!(live.iter().all(|record| record.is_closed()));
+            for stream in &mut streams {
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+            assert!(rig.engine.is_running());
+        }
+    })
+    .await
+    .unwrap();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_close_preserves_empty_unknown_duplicate_and_all_precedence() {
     let rig = Rig::new().await;
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let target_port = echo_target().await;
     let mut watch = rig
         .control
@@ -1676,7 +1835,7 @@ async fn a_closed_connection_brings_its_final_totals_to_a_watch_without_counters
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let target_port = echo_target().await;
     let mut watch = rig
         .control
@@ -1724,7 +1883,7 @@ async fn mixed_counter_and_non_counter_watchers_preserve_periodic_and_final_tota
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let target_port = echo_target().await;
 
     let mut plain = rig
@@ -1824,7 +1983,7 @@ async fn a_watch_with_counters_hears_none_for_a_connection_after_its_close() {
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let target_port = echo_target().await;
     let mut watch = rig
         .control
@@ -1872,7 +2031,7 @@ async fn a_failed_dial_is_watched_as_a_connection_that_opens_and_closes_with_why
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut watch = rig
         .control
         .connection_watch(ConnectionWatchParams::default())
@@ -1927,7 +2086,7 @@ async fn a_closed_connection_says_which_side_ended_it_or_that_the_core_did() {
     let proxy = port_to_bind_later();
     rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut watch = rig
         .control
         .connection_watch(ConnectionWatchParams::default())
@@ -2130,7 +2289,7 @@ async fn a_connection_says_when_each_step_of_setting_it_up_happened() {
         "mixed-port: {proxy}\ndns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:{dns_port}\nrules:\n  - DOMAIN,dial.test,DIRECT\n  - IP-CIDR,192.0.2.0/24,REJECT\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut watch = rig
         .control
         .connection_watch(ConnectionWatchParams::default())
@@ -2214,7 +2373,7 @@ async fn a_connection_names_the_dns_queries_that_gave_out_its_address() {
         "mixed-port: {proxy}\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:{dns_port}\nrules:\n  - DOMAIN,dial.test,DIRECT\n  - IP-CIDR,198.51.100.0/24,REJECT\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut queries = rig
         .control
         .dns_watch(DnsWatchParams::default())
@@ -2300,7 +2459,7 @@ async fn a_udp_flow_names_the_dns_queries_its_direct_dial_made() {
         "mixed-port: {proxy}\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{dns_port}\nrules:\n  - DOMAIN,udp.test,DIRECT\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut queries = rig
         .control
         .dns_watch(DnsWatchParams::default())
@@ -2369,7 +2528,7 @@ async fn a_connection_names_the_position_of_the_rule_that_decided_it() {
         "mixed-port: {proxy}\nrules:\n  - DOMAIN,never.test,REJECT\n  - DST-PORT,{by_port},DIRECT\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut watch = rig
         .control
         .connection_watch(ConnectionWatchParams::default())
@@ -2428,7 +2587,7 @@ async fn a_smart_redial_that_fails_through_every_member_is_watched_as_one_failur
         free_port()
     ));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut watch = rig
         .control
         .connection_watch(ConnectionWatchParams::default())
@@ -2585,7 +2744,7 @@ async fn after_a_shutdown_a_started_core_serves_its_port_and_finishes_a_delay_ru
     let echo = concord_test_support::tcp_echo().await;
     rig.write_config(&format!("mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n"));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     rig.engine.shutdown().await;
 
     rig.control
@@ -2596,7 +2755,7 @@ async fn after_a_shutdown_a_started_core_serves_its_port_and_finishes_a_delay_ru
         .await
         .unwrap();
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     let mut stream = through_the_proxy(port, echo.port()).await;
     stream.write_all(b"again").await.unwrap();
     let mut echoed = [0u8; 5];
@@ -2696,15 +2855,6 @@ async fn the_profile_helpers_read_without_applying() {
     );
     assert_eq!(inspected.match_rules, ["MATCH,G"]);
     assert_eq!(inspected.digest.len(), 64);
-    let outbounds = rig
-        .control
-        .profile_outbounds(ProfileParams {
-            profile: rig.profile("p.yaml"),
-        })
-        .await
-        .unwrap();
-    assert_eq!(outbounds.proxies[0].name, "a");
-    assert_eq!(outbounds.proxy_groups[0].kind, "select");
     let invalid = rig
         .control
         .config_validate(ConfigValidateParams {
@@ -2789,6 +2939,61 @@ async fn a_service_with_a_capability_it_lacks_answers_unsupported() {
     assert!(matches!(device.data, ErrorData::NotFound { ref entity, .. } if entity == "handle"));
     #[cfg(not(unix))]
     assert!(matches!(device.data, ErrorData::Unsupported { .. }));
+    rig.finish().await;
+}
+
+// A local stream can stand in for an inherited device here. Closing its peer ends the live reader.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn failed_fd_replacements_clear_the_old_tun_fault_in_events_and_new_snapshots() {
+    use std::os::unix::net::UnixStream;
+
+    let rig = Rig::new().await;
+    rig.write_config("rules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
+    let start = |fd, address: &str| TunStartParams {
+        source: TunSource::Inherited {
+            handle: rig.control.adopted_fds().adopt(fd),
+        },
+        mtu: None,
+        address: vec![address.to_owned()],
+        dns: vec![],
+        congestion_controller: None,
+    };
+    let state = || rig.control.engine_state(EngineStateParams::default());
+    for (address, reason) in [
+        ("invalid", "invalid tun address"),
+        ("172.19.0.1/30", "tun start failed at tun device"),
+    ] {
+        let (peer, device) = UnixStream::pair().unwrap();
+        rig.control
+            .tun_start(start(device.into(), "172.19.0.1/30"))
+            .await
+            .unwrap();
+        let mut watch = state().await.unwrap();
+        assert!(watch.snapshot.unwrap().faults.is_empty());
+        drop(peer);
+        let failed = next(&mut watch.events).await;
+        assert_eq!(failed.faults.len(), 1);
+        assert_eq!(failed.faults[0].service, FaultService::Tun);
+
+        let fd = std::fs::File::open("/dev/null").unwrap();
+        let error = rig
+            .control
+            .tun_start(start(fd.into(), address))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains(reason), "{error:?}");
+        assert!(rig.engine.tun_fault().is_none());
+        let snapshot = state().await.unwrap().snapshot.unwrap();
+        assert!(
+            snapshot.faults.is_empty(),
+            "{address}: {:?}",
+            snapshot.faults
+        );
+        assert_eq!(next(&mut watch.events).await, snapshot);
+    }
     rig.finish().await;
 }
 
@@ -3035,6 +3240,7 @@ p = title=x
             arguments: BTreeMap::from([("host".to_string(), "b.test".to_string())]),
             attachments: BTreeMap::new(),
             language: String::new(),
+            system_version: String::new(),
         })
         .await
         .unwrap();
@@ -3156,7 +3362,7 @@ async fn a_shutdown_whose_caller_goes_away_still_tears_down_before_core_init() {
         "mixed-port: {port}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    rig.control.engine_start(Empty::default()).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     assert!(
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err(),
         "mixed-port listener must be bound after engine_start"
@@ -3204,7 +3410,7 @@ async fn a_start_whose_request_goes_away_still_reaches_the_state_stream() {
         .unwrap();
     assert_eq!(watch.snapshot.unwrap().state, EngineState::Configured);
 
-    let mut start = Box::pin(rig.control.engine_start(Empty::default()));
+    let mut start = Box::pin(rig.control.engine_start(Default::default()));
     let first_poll = std::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(start.as_mut(), cx))
     })

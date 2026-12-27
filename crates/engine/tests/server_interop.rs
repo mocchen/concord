@@ -271,6 +271,20 @@ fn cases() -> Vec<Case> {
             Some(UUID),
         ),
         case(
+            "trusttunnel-h2",
+            &format!("type: trusttunnel, {tls}, users: [{{username: alice, password: pw}}]"),
+            "type: trusttunnel, username: alice, password: pw, sni: localhost, skip-cert-verify: true, udp: true, health-check: true",
+            Some("alice"),
+        ),
+        case(
+            "trusttunnel-h3",
+            &format!(
+                "type: trusttunnel, {tls}, network: [udp], users: [{{username: alice, password: pw}}]"
+            ),
+            "type: trusttunnel, username: alice, password: pw, sni: localhost, skip-cert-verify: true, udp: true, quic: true",
+            Some("alice"),
+        ),
+        case(
             "tuic-v4",
             &format!("type: tuic, {tls}, token: [tk]"),
             "type: tuic, token: tk, sni: localhost, skip-cert-verify: true, udp: true",
@@ -563,7 +577,7 @@ fn reality_cases() -> Vec<Case> {
     ]
 }
 
-/// TCP JLS in front of all six TCP inbounds (`mihomo alpha 3c0d10a5` / `v1.19.34+`).
+/// TCP JLS in front of all six TCP inbounds (`mihomo alpha d46a8e8b` / `v1.19.34+`).
 fn jls_cases() -> Vec<Case> {
     let srv = format!(
         "jls-config: {{enable: true, dest: '{HANDSHAKE}', sni: inner.test, \
@@ -745,10 +759,20 @@ fn ech_cases() -> Vec<Case> {
             &format!("type: anytls, password: pw, udp: true, {trust}, {ech}"),
             Some("alice"),
         ),
+        case(
+            "trusttunnel-mtls-ech",
+            &format!(
+                "type: trusttunnel, {tls}, client-auth-cert: client.crt, users: [{{username: alice, password: pw}}]"
+            ),
+            &format!(
+                "type: trusttunnel, username: alice, password: pw, udp: true, {trust}, certificate: client.crt, private-key: client.key, {ech}"
+            ),
+            Some("alice"),
+        ),
     ]
 }
 
-/// ShadowQUIC server over QUIC JLS (`mihomo alpha 3c0d10a5` / `v1.19.34+`).
+/// ShadowQUIC server over QUIC JLS (`mihomo alpha d46a8e8b` / `v1.19.34+`).
 fn shadowquic_cases() -> Vec<Case> {
     let upstream =
         format!("jls-upstream: {{addr: '{JLS_UDP_UPSTREAM}', sni: sq.test, proxy: DIRECT}}");
@@ -983,6 +1007,7 @@ fn start_mihomo(
     cases: &[Case],
     ports: &[(u16, u16)],
     ech_config: &str,
+    ready_port: Option<u16>,
 ) -> Mihomo {
     let mut config = format!(
         "log-level: {}\nipv6: false\nproxies:\n",
@@ -1005,6 +1030,9 @@ fn start_mihomo(
         );
     }
     config.push_str("rules:\n  - MATCH,DIRECT\n");
+    if let Some(port) = ready_port {
+        writeln!(config, "mixed-port: {port}").unwrap();
+    }
     std::fs::write(dir.join("config.yaml"), config).unwrap();
     let log = dir.join("mihomo.log");
     let out = std::fs::File::create(&log).unwrap();
@@ -1124,14 +1152,17 @@ async fn start_concord(
     }
     config.push_str("rules:\n  - MATCH,DIRECT\n");
     std::fs::write(home.join("config.yaml"), config).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine.init_async(home.to_str().unwrap(), 0).await.unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -1142,13 +1173,7 @@ async fn start_concord(
     engine
 }
 
-/// Holds the write half open: mihomo's gun conn has no `CloseWrite` (`transport/gun/gun.go:189`), so
-/// a half-close would end its reply as well, whatever the server.
-async fn socks_tcp(
-    port: u16,
-    target: SocketAddr,
-    len: usize,
-) -> std::io::Result<(OwnedReadHalf, OwnedWriteHalf)> {
+async fn socks_connect(port: u16, target: SocketAddr) -> std::io::Result<TcpStream> {
     let SocketAddr::V4(target) = target else {
         panic!("IPv4 expected")
     };
@@ -1156,15 +1181,29 @@ async fn socks_tcp(
     stream.write_all(&[5, 1, 0]).await?;
     let mut method = [0u8; 2];
     stream.read_exact(&mut method).await?;
+    if method != [5, 0] {
+        return Err(std::io::Error::other(format!("SOCKS method {method:?}")));
+    }
     let mut request = vec![5, 1, 0, 1];
     request.extend_from_slice(&target.ip().octets());
     request.extend_from_slice(&target.port().to_be_bytes());
     stream.write_all(&request).await?;
     let mut reply = [0u8; 10];
     stream.read_exact(&mut reply).await?;
-    if reply[1] != 0 {
-        return Err(std::io::Error::other(format!("SOCKS reply {}", reply[1])));
+    if reply[..4] != [5, 0, 0, 1] {
+        return Err(std::io::Error::other(format!("SOCKS reply {reply:?}")));
     }
+    Ok(stream)
+}
+
+/// Holds the write half open: mihomo's gun conn has no `CloseWrite` (`transport/gun/gun.go:189`), so
+/// a half-close would end its reply as well, whatever the server.
+async fn socks_tcp(
+    port: u16,
+    target: SocketAddr,
+    len: usize,
+) -> std::io::Result<(OwnedReadHalf, OwnedWriteHalf)> {
+    let stream = socks_connect(port, target).await?;
     let data: Vec<u8> = (0..len)
         .map(|i| u8::try_from(i * 7 % 251).unwrap_or(0))
         .collect();
@@ -1423,6 +1462,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs CONCORD_MIHOMO"]
 async fn mihomo_clients_reach_every_concord_server() {
+    concord_platform::raise_fd_limit();
     let binary = concord_test_support::peer("CONCORD_MIHOMO");
     let cases = cases();
     assert!(!cases.is_empty(), "CONCORD_CASE names no case");
@@ -1474,7 +1514,14 @@ async fn mihomo_clients_reach_every_concord_server() {
             dials.push((*server, *client));
         }
     }
-    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &dials, &ech_config);
+    let mut mihomo = start_mihomo(
+        &binary,
+        client_dir.path(),
+        &cases,
+        &dials,
+        &ech_config,
+        None,
+    );
     wait_listening(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
     let (inner, trusted, echoed) = tls13_echo().await;
 
@@ -1654,9 +1701,12 @@ async fn snell_random_probe_matches_mihomo() {
     mihomo_cfg.push_str("rules:\n  - MATCH,DIRECT\n");
 
     std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -1664,7 +1714,7 @@ async fn snell_random_probe_matches_mihomo() {
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -1870,9 +1920,12 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
         port_to_bind_later()
     );
     std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -1880,7 +1933,7 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -2014,9 +2067,12 @@ async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
         port_to_bind_later()
     );
     std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -2024,7 +2080,7 @@ async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -2243,9 +2299,12 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
          \x20 - MATCH,hy2-out\n",
     );
     std::fs::write(concord_dir.path().join("config.yaml"), concord_cfg).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -2253,7 +2312,7 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -2469,9 +2528,12 @@ async fn mieru_tcp_probe_matches_mihomo() {
     );
 
     std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -2479,7 +2541,7 @@ async fn mieru_tcp_probe_matches_mihomo() {
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -2571,6 +2633,33 @@ async fn mieru_tcp_probe_matches_mihomo() {
     engine.shutdown().await;
 }
 
+fn closed(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+async fn expect_closed_after_connect(port: u16, target: SocketAddr, label: &str, peer: &Mihomo) {
+    timeout(PATIENCE, async {
+        let mut stream = socks_connect(port, target)
+            .await
+            .unwrap_or_else(|e| panic!("{label} SOCKS connect failed: {e}\n{}", peer.log()));
+        stream
+            .write_all(&[0; 1024])
+            .await
+            .unwrap_or_else(|e| panic!("{label} write failed: {e}\n{}", peer.log()));
+        let result = stream.read_u8().await;
+        assert!(
+            matches!(&result, Err(e) if closed(e)),
+            "{label} expected close before echo, got {result:?}\n{}",
+            peer.log()
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} timed out\n{}", peer.log()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs CONCORD_MIHOMO"]
 async fn vless_decryption_negative_and_restart_recovery() {
@@ -2587,9 +2676,12 @@ async fn vless_decryption_negative_and_restart_recovery() {
     let start_engine = |cfg: String| async move {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("config.yaml"), cfg).unwrap();
-        let engine = Engine::without_loopback_guard(EngineConfig {
+        let engine = Engine::new(EngineConfig {
             sink: Arc::new(Quiet),
-            android: false,
+            host: concord_engine::HostProfile {
+                loopback_guard: false,
+                ..concord_engine::HostProfile::native()
+            },
             platform: Arc::new(NativePlatform::new()),
         });
         engine
@@ -2597,7 +2689,7 @@ async fn vless_decryption_negative_and_restart_recovery() {
             .await
             .unwrap();
         engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
@@ -2611,7 +2703,7 @@ async fn vless_decryption_negative_and_restart_recovery() {
 
     let (_home1, engine1) = start_engine(server_cfg.clone()).await;
 
-    let wrong_pub = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let bob_public = "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"; // RFC 7748 §6.1
     let cases = vec![
         case(
             "vd-good",
@@ -2625,22 +2717,45 @@ async fn vless_decryption_negative_and_restart_recovery() {
             "vd-wrong-key",
             "",
             &format!(
-                "type: vless, uuid: {UUID}, udp: true, encryption: 'mlkem768x25519plus.native.0rtt.{wrong_pub}.{VLESS_MLKEM_CLIENT}'"
+                "type: vless, uuid: {UUID}, udp: true, encryption: 'mlkem768x25519plus.native.0rtt.{bob_public}.{VLESS_MLKEM_CLIENT}'"
             ),
             None,
         ),
     ];
-    let ports = vec![(server_port, good_port), (server_port, bad_port)];
+    let server = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
+    let (wrong, wrong_seen) = tap(server).await;
+    let ports = vec![(server_port, good_port), (wrong.port(), bad_port)];
     let client_dir = tempfile::tempdir().unwrap();
-    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "");
-    wait_listening(&mut mihomo, [good_port, bad_port].into_iter()).await;
+    let ready_port = port_to_bind_later();
+    let mut mihomo = start_mihomo(
+        &binary,
+        client_dir.path(),
+        &cases,
+        &ports,
+        "",
+        Some(ready_port),
+    );
+    wait_listening(&mut mihomo, [good_port, bad_port, ready_port].into_iter()).await;
+
+    // mihomo opens listeners before Running. A DIRECT echo leaves the first VLESS ticket untouched.
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    timeout(PATIENCE, async {
+        loop {
+            tick.tick().await;
+            match socks_tcp(ready_port, tcp, 1).await {
+                Ok(_) => break,
+                Err(e) if closed(&e) => continue,
+                Err(e) => panic!("DIRECT readiness failed: {e}\n{}", mihomo.log()),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("DIRECT readiness timed out\n{}", mihomo.log()));
 
     // 1) Negative control: wrong key must fail.
-    let bad = timeout(PATIENCE, socks_tcp(bad_port, tcp, 1024)).await;
-    assert!(
-        !matches!(bad, Ok(Ok(_))),
-        "mismatched decryption key unexpectedly succeeded"
-    );
+    expect_closed_after_connect(bad_port, tcp, "wrong key", &mihomo).await;
+    assert!(!wrong_seen.read().is_empty(), "no handshake sent to server");
+    assert!(wrong_seen.written().is_empty(), "unexpected server reply");
 
     // 2) Good client primes 1-RTT ticket then completes 0-RTT connection.
     let _first = timeout(PATIENCE, socks_tcp(good_port, tcp, 4096))
@@ -2658,11 +2773,7 @@ async fn vless_decryption_negative_and_restart_recovery() {
     engine1.shutdown().await;
     let (_home2, engine2) = start_engine(server_cfg).await;
 
-    let stale = timeout(PATIENCE, socks_tcp(good_port, tcp, 1024)).await;
-    assert!(
-        !matches!(stale, Ok(Ok(_))),
-        "stale 0-RTT ticket should fail once after server restart"
-    );
+    expect_closed_after_connect(good_port, tcp, "stale ticket", &mihomo).await;
     let _recovered = timeout(PATIENCE, socks_tcp(good_port, tcp, 4096))
         .await
         .expect("post-restart 1-RTT recovery timed out")
@@ -2860,9 +2971,12 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
     );
 
     std::fs::write(home.path().join("config.yaml"), concord_cfg).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -2870,7 +2984,7 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -3135,7 +3249,7 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
         [handshake, handshake, handshake],
     )
     .await;
-    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "");
+    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "", None);
     wait_listening(&mut mihomo, ports.iter().map(|(_, c)| *c)).await;
     let tcp = tcp_echo().await;
 
@@ -3227,9 +3341,12 @@ async fn xhttp_http_probe_matches_mihomo() {
     };
 
     std::fs::write(home.path().join("config.yaml"), listener(c_port)).unwrap();
-    let engine = Engine::without_loopback_guard(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
-        android: false,
+        host: concord_engine::HostProfile {
+            loopback_guard: false,
+            ..concord_engine::HostProfile::native()
+        },
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -3237,7 +3354,7 @@ async fn xhttp_http_probe_matches_mihomo() {
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),

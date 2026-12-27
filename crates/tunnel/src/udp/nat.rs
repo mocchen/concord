@@ -1,6 +1,7 @@
 use dashmap::mapref::entry::Entry;
 use tokio::task::coop::consume_budget;
 
+use super::assoc::AssocScope;
 use super::session::{aborted, dispatch, send};
 use super::*;
 
@@ -18,11 +19,11 @@ pub(super) struct BoundFlow {
 pub(super) struct FlowInit {
     pub(super) runtime: Arc<Runtime>,
     pub(super) flow: Arc<Flow>,
-    pub(super) scope: Option<CancellationToken>,
+    pub(super) scope: Option<Arc<AssocScope>>,
     pub(super) id: FlowId,
     pub(super) state: FlowState,
     pub(super) reply: Arc<dyn UdpReply>,
-    pub(super) epoch: CloseEpoch,
+    pub(super) closing: CancellationToken,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,8 +49,9 @@ impl ConnectionMemory {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct UdpNat {
+    /// How many flows the table holds, and how many targets one fixed-target listener holds.
+    pub(crate) max_flows: usize,
     pub(super) flows: DashMap<FlowId, Arc<Flow>>,
     /// The flows by the sweep tick each was queued under, in queueing order within a tick.
     pub(super) recency: Mutex<BTreeMap<u32, VecDeque<Recent>>>,
@@ -59,6 +61,12 @@ pub(crate) struct UdpNat {
     pub(super) scanning: AtomicBool,
     #[cfg(test)]
     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Default for UdpNat {
+    fn default() -> Self {
+        UdpNat::with_max_flows(MAX_FLOWS)
+    }
 }
 
 /// Tells the reply the session ended once its teardown is over, even if a step unwound.
@@ -71,6 +79,19 @@ impl Drop for EndNotice<'_> {
 }
 
 impl UdpNat {
+    pub(crate) fn with_max_flows(max_flows: usize) -> Self {
+        UdpNat {
+            max_flows,
+            flows: DashMap::default(),
+            recency: Mutex::default(),
+            slots: DashMap::default(),
+            clock: AtomicU32::default(),
+            scanning: AtomicBool::default(),
+            #[cfg(test)]
+            before_plain_publish: Mutex::default(),
+        }
+    }
+
     pub(crate) fn memory_usage(&self, open: usize) -> ConnectionMemory {
         ConnectionMemory::new(open, self.flows.len(), self.slots.len())
     }
@@ -79,21 +100,16 @@ impl UdpNat {
         self.clock.load(Ordering::Relaxed)
     }
 
-    fn take_flow(&self, id: &FlowId, ptr: *const Flow) -> Option<(Arc<Flow>, Option<FlowBinding>)> {
+    pub(super) fn take_flow(
+        &self,
+        id: &FlowId,
+        ptr: *const Flow,
+    ) -> Option<(Arc<Flow>, Option<FlowBinding>)> {
         let mut binding = None;
         let (_, flow) = self.flows.remove_if(id, |_, cur| {
             std::ptr::eq(Arc::as_ptr(cur), ptr) && binding.replace(cur.take_for_retire()).is_none()
         })?;
         Some((flow, binding?))
-    }
-
-    #[cfg(test)]
-    pub(super) fn take_flow_for_test(
-        &self,
-        id: &FlowId,
-        ptr: *const Flow,
-    ) -> Option<(Arc<Flow>, Option<FlowBinding>)> {
-        self.take_flow(id, ptr)
     }
 
     pub(super) fn retire_flow_instance(&self, id: &FlowId, flow: &Arc<Flow>) {
@@ -120,7 +136,7 @@ impl UdpNat {
         if session
             .scope
             .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+            .is_some_and(|scope| scope.upgrade().is_none_or(|scope| scope.0.is_cancelled()))
         {
             session.end(ConnEnd::new(EndReason::Local));
         }
@@ -157,7 +173,7 @@ impl UdpNat {
             // excess, and the new flow, queued last, is not the one to go.
             let victim = {
                 let mut recency = lock(&self.recency);
-                let full = self.flows.len() > MAX_FLOWS;
+                let full = self.flows.len() > self.max_flows;
                 let victim = full.then(|| self.take_oldest(&mut recency)).flatten();
                 recency.entry(tick).or_default().push_back(recent);
                 victim
@@ -243,7 +259,7 @@ pub(crate) fn handle(
 /// `scope` is the association a new flow belongs to; its key is its own by `conn`.
 pub(super) fn handle_scoped(
     inner: &Arc<Inner>,
-    scope: Option<&CancellationToken>,
+    scope: Option<&Arc<AssocScope>>,
     flow: UdpFlow<'_>,
     payload: UdpPayload<'_>,
     reply: &Arc<dyn UdpReply>,
@@ -260,11 +276,11 @@ pub(super) fn handle_scoped(
             match found {
                 Some(known) => (id, known),
                 None => {
-                    if let Some(runtime) = inner.runtime_for(flow.inbound.kind) {
+                    if let Some(entered) = inner.enter(flow.inbound.kind) {
                         let scope = scope.cloned();
                         start_flow(
                             inner,
-                            runtime,
+                            entered,
                             scope,
                             id,
                             flow.meta(),
@@ -293,11 +309,7 @@ pub(super) fn deliver(
     }
 }
 
-fn prepare_flow_state(
-    inner: &Inner,
-    runtime: &Runtime,
-    meta: FlowMeta,
-) -> Option<(FlowState, Option<QuicPlan>)> {
+fn prepare_flow_state(runtime: &Runtime, meta: FlowMeta) -> Option<(FlowState, Option<QuicPlan>)> {
     let mut state = FlowState::new(meta);
     if !state.valid() {
         tracing::warn!(
@@ -307,14 +319,8 @@ fn prepare_flow_state(
         );
         return None;
     }
-    let mut handled = state.clone();
-    if let Err(err) = pre_handle(&mut handled, &runtime.dns) {
+    if let Err(err) = pre_handle(&mut state.clone(), &runtime.dns) {
         tracing::debug!("[Metadata PreHandle] error: {err}");
-        return None;
-    }
-    if let Some(slot) = inner.interceptor.load_full()
-        && slot.0.drop_quic(&handled.intercept())
-    {
         return None;
     }
 
@@ -326,12 +332,12 @@ fn prepare_flow_state(
     Some((state, plan))
 }
 
-fn build_flow(inner: &Inner, plan: Option<QuicPlan>) -> Arc<Flow> {
+fn build_flow(inner: &Inner, plan: Option<QuicPlan>, idle: Duration) -> Arc<Flow> {
     let sniff = plan.map_or(SniffState::Idle, |plan| SniffState::Waiting {
         sniffer: plan.into_sniffer(),
         deadline: Instant::now() + QUIC_WAIT,
     });
-    Flow::new(inner.nat.now(), sniff)
+    Flow::new(inner.nat.now(), sniff, idle)
 }
 
 fn spawn_established(inner: &Arc<Inner>, init: FlowInit) {
@@ -341,20 +347,20 @@ fn spawn_established(inner: &Arc<Inner>, init: FlowInit) {
 
 fn start_flow(
     inner: &Arc<Inner>,
-    runtime: Arc<Runtime>,
-    scope: Option<CancellationToken>,
+    (runtime, closing): (Arc<Runtime>, CancellationToken),
+    scope: Option<Arc<AssocScope>>,
     id: FlowId,
     meta: FlowMeta,
     payload: UdpPayload<'_>,
     reply: Arc<dyn UdpReply>,
 ) {
-    let Some((state, plan)) = prepare_flow_state(inner, &runtime, meta) else {
+    let Some((state, plan)) = prepare_flow_state(&runtime, meta) else {
         return;
     };
-    let epoch = CloseEpoch::capture(inner);
+    let idle = idle_for(id.dst.port(), payload.as_slice());
     let slot = inner
         .nat
-        .get_or_create_flow(id.clone(), move || build_flow(inner, plan));
+        .get_or_create_flow(id.clone(), move || build_flow(inner, plan, idle));
     let (flow, created) = match slot {
         FlowSlot::Existing(flow) => (flow, false),
         FlowSlot::Created(flow) => (flow, true),
@@ -370,14 +376,14 @@ fn start_flow(
                 id,
                 state,
                 reply,
-                epoch,
+                closing,
             },
         );
     }
 }
 
 pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
-    let closing = init.epoch.closing.clone();
+    let closing = init.closing.clone();
     let scope = init.scope.clone();
     let flow = init.flow.clone();
     let set_up = async {
@@ -386,11 +392,16 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
             return Ok(());
         }
         let _ = pre_handle(&mut init.state, &init.runtime.dns);
+        if let Some(slot) = inner.interceptor.load_full()
+            && slot.0.drop_quic(&init.state.intercept())
+        {
+            return Err(io::Error::other("QUIC dropped for MITM"));
+        }
         connect(&inner, &mut init).await
     };
     let set_up = until_cancelled(&closing, set_up);
     let res = match &scope {
-        Some(scope) => until_cancelled(scope, set_up).await.flatten(),
+        Some(scope) => until_cancelled(&scope.0, set_up).await.flatten(),
         None => set_up.await,
     };
     if !matches!(res, Some(Ok(()))) {
@@ -420,6 +431,8 @@ pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
     }
     let prev = std::mem::replace(&mut lock(&flow.pending).sniff, SniffState::Idle);
     if let SniffState::Done(outcome) = prev {
+        flow.idle
+            .store(idle::ticks(idle::QUIC_IDLE), Ordering::Relaxed);
         outcome.apply(&mut state.sniff_target());
     }
 }
@@ -447,6 +460,9 @@ pub(super) fn bind_flow_to_session(
     }
     flows.insert(id.clone(), Arc::downgrade(&flow));
     drop(guard);
+    session
+        .idle
+        .fetch_max(flow.idle.load(Ordering::Relaxed), Ordering::Relaxed);
     let restore = id.dst.ip().and_then(|origin| {
         let (ip, origin) = (unmap(target.addr.ip()), unmap(origin));
         session.map_target(ip, origin).then_some((ip, origin))
@@ -491,7 +507,7 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
         scope: init.scope.as_ref(),
         target,
         via,
-        closes: init.epoch.closes,
+        closing: &init.closing,
         deadline,
     };
     connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await

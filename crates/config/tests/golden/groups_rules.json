@@ -26,6 +26,7 @@
   "tcp-concurrent": false,
   "find-process-mode": "strict",
   "global-ua": "clash.meta/1.10.0",
+  "etag-support": true,
   "keep-alive-idle": 0,
   "keep-alive-interval": 0,
   "disable-keep-alive": false,
@@ -208,6 +209,7 @@
     ],
     "fake-ip-filter-mode": "blacklist",
     "fake-ip-ttl": 1,
+    "fake-ip-disable-mapping": false,
     "default-nameserver": [
       "114.114.114.114",
       "223.5.5.5",

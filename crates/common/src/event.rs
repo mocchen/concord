@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::conn::ConnRecord;
 use crate::options::{FindProcessMode, LogLevel, TunnelMode};
 
@@ -111,6 +113,30 @@ impl<R: Fn(ResourcePhase)> Fetch<R> {
         self.open = false;
         (self.report)(phase);
     }
+}
+
+/// Reports once the apply that made the provider has `answered`: the host knows of it then.
+pub async fn first_load<T, E: std::fmt::Display>(
+    load: impl Future<Output = Result<T, E>>,
+    answered: &CancellationToken,
+    report: impl Fn(ResourcePhase),
+) -> Result<T, E> {
+    let mut load = std::pin::pin!(load);
+    let early = tokio::select! {
+        loaded = &mut load => Some(loaded),
+        () = answered.cancelled() => None,
+    };
+    answered.cancelled().await;
+    let fetch = Fetch::start(report);
+    let loaded = match early {
+        Some(loaded) => loaded,
+        None => load.await,
+    };
+    fetch.finish(match &loaded {
+        Ok(_) => ResourcePhase::Updated,
+        Err(err) => ResourcePhase::Failed(err.to_string()),
+    });
+    loaded
 }
 
 impl<R: Fn(ResourcePhase)> Drop for Fetch<R> {
@@ -258,6 +284,21 @@ pub enum CoreEvent {
 pub trait EventSink: Send + Sync {
     fn enabled(&self) -> bool;
     fn publish(&self, event: CoreEvent);
+
+    /// Synchronous sinks publish in stamp order. Queued sinks return the wakeup
+    /// to run after the route lock is released.
+    fn enqueue_route(&self, view: RouteView) -> Option<Box<dyn FnOnce() + Send>> {
+        self.publish(CoreEvent::RouteChanged(view));
+        None
+    }
+
+    /// The first half of [`publish`](Self::publish), for a caller that fixes the event's place
+    /// under a lock: queues it without waking or calling a receiver, and returns the rest,
+    /// which the caller runs once the lock is released. A sink with no queue of its own
+    /// delivers from the returned call.
+    fn enqueue<'a>(&'a self, event: CoreEvent) -> Box<dyn FnOnce() + Send + 'a> {
+        Box::new(move || self.publish(event))
+    }
 
     /// Whether any subscriber wants periodic per-connection traffic counters.
     /// Sinks that do not separate topics inherit [`enabled`](Self::enabled).

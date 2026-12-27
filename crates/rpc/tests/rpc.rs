@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use concord_api::{ControlService, PolicyQueue, QueueStream, ServiceInfo, Subscription};
 use concord_common::sync::lock;
+use concord_message::{MessageChannel, MessageReader, MessageWriter, SendError, ServerConfig};
 use concord_proto::ApiError;
 use concord_proto::StreamPolicy;
 use concord_proto::types::*;
-use concord_rpc::{MessageChannel, MessageReader, MessageWriter, SendError, Server, ServerConfig};
+use concord_rpc::Server;
 use futures_util::stream::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 mod support;
 use support::MemoryChannel;
@@ -54,6 +55,7 @@ struct Mock {
     polls: Arc<AtomicUsize>,
     traffic: Mutex<Option<Arc<PolicyQueue<Traffic>>>>,
     logs: Mutex<Option<Arc<PolicyQueue<LogEntry>>>>,
+    dns: Mutex<Option<Arc<PolicyQueue<DnsEntry>>>>,
     deltas: Mutex<Option<Arc<PolicyQueue<ConnectionDelta>>>>,
 }
 
@@ -108,6 +110,7 @@ impl ControlService for Mock {
                 mitm: self.mitm,
                 ech: false,
                 system_stack: false,
+                checks_profile_sha256: false,
             },
             engine: EngineStatus {
                 state: EngineState::Created,
@@ -143,14 +146,20 @@ impl ControlService for Mock {
     }
 
     async fn config_apply(&self, params: ConfigApplyParams) -> Result<ConfigApplyResult, ApiError> {
-        let name = format!("apply {}", params.options.test_url);
+        let ApplySource::Fallback { reason, .. } = params.source else {
+            unreachable!("each apply here names itself in a fallback")
+        };
+        let name = format!("apply {reason}");
         self.note(format!("start {name}"));
         let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         self.release.notified().await;
         self.running.fetch_sub(1, Ordering::SeqCst);
         self.note(format!("end {name}"));
-        Ok(ConfigApplyResult { warnings: vec![] })
+        Ok(ConfigApplyResult {
+            warnings: vec![],
+            digest: None,
+        })
     }
 
     async fn delay_test(&self, params: DelayTestParams) -> Result<DelayResult, ApiError> {
@@ -208,6 +217,13 @@ impl ControlService for Mock {
         _params: LogWatchParams,
     ) -> Result<Subscription<Empty, LogEntry>, ApiError> {
         Ok(Subscription::new(None, self.subscription(&self.logs)))
+    }
+
+    async fn dns_watch(
+        &self,
+        _params: DnsWatchParams,
+    ) -> Result<Subscription<Empty, DnsEntry>, ApiError> {
+        Ok(Subscription::new(None, self.subscription(&self.dns)))
     }
 
     async fn connection_watch(
@@ -349,7 +365,7 @@ fn queue<T>(
 }
 
 fn named(name: &str) -> Value {
-    json!({"options": {"testUrl": name}})
+    json!({"source": {"fallback": {"reason": name}}})
 }
 
 fn traffic(up: i64) -> Traffic {
@@ -358,6 +374,22 @@ fn traffic(up: i64) -> Traffic {
         down: 0,
         total_up: 0,
         total_down: 0,
+    }
+}
+
+fn lookup(id: u64) -> DnsEntry {
+    DnsEntry {
+        id,
+        domain: "images.assets.static.eu.example.com".into(),
+        query_type: "A".into(),
+        initiator: "app".into(),
+        upstream: "https://dns.example.net/dns-query".into(),
+        cached: false,
+        answers: vec!["192.0.2.10".into(), "192.0.2.11".into()],
+        rcode: "NOERROR".into(),
+        error: String::new(),
+        delay: 20,
+        time: 1_700_000_000_000,
     }
 }
 
@@ -759,6 +791,117 @@ async fn a_batch_collects_events_for_its_window_and_stops_at_its_size() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_backlog_waits_for_one_window_and_the_next_event_for_its_own() {
+    let window = Duration::from_secs(1);
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
+    client
+        .call(
+            "log.watch",
+            json!({"credit": 8, "maxBatchMs": 1000, "maxBatchBytes": 1}),
+        )
+        .await;
+
+    let start = Instant::now();
+    for text in ["a", "b", "c", "d"] {
+        source.push(entry(text));
+    }
+    for expected in ["a", "b", "c", "d"] {
+        let batch = client.event().await;
+        assert_eq!(batch["params"]["data"][0]["text"], expected, "{batch}");
+    }
+    let waited = start.elapsed();
+    assert!(waited >= window && waited < window * 2, "{waited:?}");
+
+    settle().await;
+    let start = Instant::now();
+    source.push(entry("e"));
+    assert_eq!(client.event().await["params"]["data"][0]["text"], "e");
+    assert!(start.elapsed() >= window, "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_never_fills_a_batch_gets_one_each_window() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
+    client
+        .call("log.watch", json!({"credit": 8, "maxBatchMs": 1000}))
+        .await;
+
+    tokio::spawn(async move {
+        for _ in 0..12 {
+            source.push(entry("steady"));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+
+    for _ in 0..3 {
+        let batch = client.event().await;
+        let events = batch["params"]["data"].as_array().unwrap().len();
+        assert_eq!(events, 4, "{batch}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backlog_is_left_in_the_queue_until_there_is_credit() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
+    let opened = client
+        .call(
+            "log.watch",
+            json!({"credit": 1, "maxBatchMs": 1000, "maxBatchBytes": 1}),
+        )
+        .await;
+    let sub = opened["result"]["sub"].as_u64().unwrap();
+    for text in ["a", "b", "c"] {
+        source.push(entry(text));
+    }
+
+    assert_eq!(client.event().await["params"]["data"][0]["text"], "a");
+    client.quiet().await;
+    assert_eq!(source.len(), 2);
+
+    client
+        .send(json!({"jsonrpc": "2.0", "method": "$/credit", "params": {"sub": sub, "n": 1}}))
+        .await;
+    assert_eq!(client.event().await["params"]["data"][0]["text"], "b");
+    client.quiet().await;
+    assert_eq!(source.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_dns_stream_loses_nothing_in_a_window_of_a_second() {
+    const TOTAL: u64 = 8000;
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let source = queue(&mock.dns, StreamPolicy::DropOldest, 1024);
+    let opened = client.call("dns.watch", json!({"maxBatchMs": 1000})).await;
+    let sub = opened["result"]["sub"].as_u64().unwrap();
+    let len = serde_json::to_vec(&lookup(TOTAL)).unwrap().len();
+    assert!((230..=250).contains(&len), "{len} bytes");
+
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        for id in 1..=TOTAL {
+            if id % 4 == 1 {
+                tick.tick().await;
+            }
+            source.push(lookup(id));
+        }
+    });
+
+    let mut ids = Vec::new();
+    while ids.last() != Some(&TOTAL) {
+        let batch = client.event().await;
+        let data = batch["params"]["data"].as_array().unwrap();
+        ids.extend(data.iter().map(|entry| entry["id"].as_u64().unwrap()));
+        client
+            .send(json!({"jsonrpc": "2.0", "method": "$/credit", "params": {"sub": sub, "n": 1}}))
+            .await;
+    }
+    assert!(ids.iter().copied().eq(1..=TOTAL), "{} arrived", ids.len());
+}
+
 fn limited(max: u64) -> ServerConfig {
     ServerConfig {
         max_message: max,
@@ -1075,8 +1218,8 @@ struct ScriptedWriter {
 }
 
 impl MessageReader for ScriptedReader {
-    async fn recv(&mut self) -> std::io::Result<Option<concord_rpc::Incoming>> {
-        Ok(self.0.recv().await.map(concord_rpc::Incoming::Message))
+    async fn recv(&mut self) -> std::io::Result<Option<concord_message::Incoming>> {
+        Ok(self.0.recv().await.map(concord_message::Incoming::Message))
     }
 }
 
@@ -1354,10 +1497,111 @@ async fn a_second_request_with_an_id_in_flight_is_refused_without_touching_the_f
 }
 
 #[tokio::test]
+async fn an_unknown_method_under_an_id_in_flight_is_not_answered_for_that_id() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "delay.test", "params": {"proxy": "a"}}))
+        .await;
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "no.such"}))
+        .await;
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+    mock.release.notify_one();
+    let answer = client.response(7).await;
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 8, "method": "no.such"}))
+        .await;
+    let unknown = client.response(8).await;
+    assert_eq!(unknown["error"]["data"]["kind"], "unsupported", "{unknown}");
+}
+
+#[tokio::test]
+async fn a_message_without_a_method_under_an_id_in_flight_is_not_answered_for_that_id() {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "delay.test", "params": {"proxy": "a"}}))
+        .await;
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    client.send(json!({"jsonrpc": "2.0", "id": 7})).await;
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+    mock.release.notify_one();
+    let answer = client.response(7).await;
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
+}
+
+/// Sends `rest` under `again`, another encoding of the id a request is in flight under, and
+/// expects it refused without that request being answered for.
+async fn refused_beside_the_request_in_flight(held: &str, again: &str, rest: &str) {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let message = |id: &str, rest: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},{rest}}}"#);
+    let first = message(held, r#""method":"delay.test","params":{"proxy":"a"}"#);
+    assert!(client.channel.send(first.into_bytes()).await);
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    assert!(client.channel.send(message(again, rest).into_bytes()).await);
+    let refusal = client.next_message().await.unwrap();
+
+    assert_eq!(refusal["id"], Value::Null, "{again}: {refusal}");
+    assert_eq!(refusal["error"]["code"], -32600, "{again}: {refusal}");
+    mock.release.notify_one();
+    let answer = client.next_message().await.unwrap();
+    assert_eq!(answer["id"], serde_json::from_str::<Value>(held).unwrap());
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
+}
+
+#[tokio::test]
+async fn another_encoding_of_an_id_in_flight_is_a_duplicate() {
+    let again = r#""method":"delay.test","params":{"proxy":"b"}"#;
+    refused_beside_the_request_in_flight(r#""a""#, r#""\u0061""#, again).await;
+}
+
+#[tokio::test]
+async fn a_message_refused_before_admission_is_not_answered_for_another_encoding_of_its_id() {
+    for rest in [r#""method":"no.such""#, r#""params":{}"#] {
+        refused_beside_the_request_in_flight(r#""a""#, r#""\u0061""#, rest).await;
+    }
+}
+
+#[tokio::test]
+async fn a_numeric_id_is_held_and_answered_as_it_was_written() {
+    let held = "0.10000000000000000001";
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let first = format!(
+        r#"{{"jsonrpc":"2.0","id":{held},"method":"delay.test","params":{{"proxy":"a"}}}}"#
+    );
+    assert!(client.channel.send(first.into_bytes()).await);
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    // Another decimal value, though one f64 holds both.
+    let other = br#"{"jsonrpc":"2.0","id":0.1,"method":"no.such"}"#.to_vec();
+    assert!(client.channel.send(other).await);
+    let unknown = client.channel.recv().await.unwrap();
+    let unknown = String::from_utf8(unknown).unwrap();
+    assert!(unknown.contains(r#""id":0.1,"#), "{unknown}");
+    assert!(unknown.contains("unsupported"), "{unknown}");
+
+    mock.release.notify_one();
+    let answer = client.channel.recv().await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(answer.contains(&format!(r#""id":{held},"#)), "{answer}");
+}
+
+#[tokio::test]
 async fn parameters_in_flight_are_held_to_one_message_of_bytes() {
     let (mut client, mock, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
-    let long = |tag: &str| json!({"options": {"testUrl": format!("{tag}{}", "x".repeat(3000))}});
+    let long = |tag: &str| named(&format!("{tag}{}", "x".repeat(3000)));
     let first = client.request("config.apply", long("a")).await;
     until(|| mock.running.load(Ordering::SeqCst) == 1).await;
 
@@ -1432,4 +1676,54 @@ async fn a_reused_id_is_refused_as_a_duplicate_even_when_the_session_is_full() {
     mock.release.notify_waiters();
     let answer = client.response(first).await;
     assert_eq!(answer["result"]["name"], "p0", "{answer}");
+}
+
+/// How a request held under `held` ends when `$/cancel` with `params` reaches it first.
+async fn answered_after_a_cancel(held: &str, params: &str) -> Value {
+    let (mut client, mock, _) = ready(Mock::default()).await;
+    let request = format!(
+        r#"{{"jsonrpc":"2.0","id":{held},"method":"delay.test","params":{{"proxy":"a"}}}}"#
+    );
+    assert!(client.channel.send(request.into_bytes()).await);
+    until(|| mock.running.load(Ordering::SeqCst) == 1).await;
+
+    let cancel = format!(r#"{{"jsonrpc":"2.0","method":"$/cancel","params":{params}}}"#);
+    assert!(client.channel.send(cancel.into_bytes()).await);
+    // Answered only after the cancel before it was handled.
+    let barrier = json!({"jsonrpc": "2.0", "id": "barrier", "method": "no.such"});
+    client.send(barrier).await;
+    let mut answer = None;
+    loop {
+        let message = client.next_message().await.unwrap();
+        if message["id"] == "barrier" {
+            break;
+        }
+        answer = Some(message);
+    }
+    mock.release.notify_one();
+    match answer {
+        Some(answer) => answer,
+        None => client.next_message().await.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_names_its_request_whatever_else_its_parameters_hold() {
+    for (held, params) in [
+        ("7", r#"{"id":7,"method":3}"#),
+        ("0.10000000000000000001", r#"{"id":0.10000000000000000001}"#),
+        (r#""a""#, r#"{"id":"\u0061"}"#),
+    ] {
+        let answer = answered_after_a_cancel(held, params).await;
+        assert_eq!(
+            answer["error"]["data"]["kind"], "cancelled",
+            "{params}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_with_positional_parameters_cancels_nothing() {
+    let answer = answered_after_a_cancel("7", "[7]").await;
+    assert_eq!(answer["result"]["name"], "a", "{answer}");
 }

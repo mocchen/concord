@@ -6,13 +6,13 @@ use crate::options::{Prefix, TunOptions};
 /// interface alone, Windows through the address after the interface's own.
 pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
     let mut plan = Plan::default();
-    let darwin = os == Os::MacOs;
-    if !options.auto_route && (!darwin || options.route_address.is_empty()) {
+    let mac = os == Os::Mac;
+    if !options.auto_route && (!mac || options.route_address.is_empty()) {
         return plan;
     }
     // sing-tun deletes its macOS routes only once all of them went in (`tun_darwin.go:558`,
     // `:565-567`) and leaves its Windows ones to the adapter (`tun_windows.go:676-701`).
-    plan.route_undo = if darwin {
+    plan.route_undo = if mac {
         RouteUndo::Installed
     } else {
         RouteUndo::WithDevice
@@ -25,14 +25,14 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
     let ranges = auto_route_ranges(options, os);
     // Ahead of the routes, which would take in what an interface that ignores binding sends
     // (sing-tun `611d83b7` `tun_windows.go:204-205`).
-    if !darwin {
+    if !mac {
         plan.steps
             .push(Step::InterfaceBinding(InterfaceBinding::new(
                 iface, &ranges,
             )));
     }
     for dest in ranges {
-        let gateway = if darwin {
+        let gateway = if mac {
             None
         } else if dest.is_ipv4() {
             next(&options.inet4_address)
@@ -46,7 +46,7 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
             table: None,
         }));
     }
-    if darwin && options.auto_route {
+    if mac && options.auto_route {
         let servers: Vec<_> = [&options.inet4_address, &options.inet6_address]
             .into_iter()
             .filter_map(|addresses| addresses.first().and_then(Prefix::next_host))
@@ -54,12 +54,13 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
         if !servers.is_empty() {
             plan.steps.push(Step::Dns {
                 ifname: iface.name.clone(),
+                if_index: iface.index,
                 servers,
             });
         }
     }
     if options.strict_route {
-        if darwin {
+        if mac {
             plan.warnings
                 .push("strict-route has no effect on this platform".into());
         } else {
@@ -67,7 +68,6 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
                 if_index: iface.index,
                 inet4: !options.inet4_address.is_empty(),
                 inet6: !options.inet6_address.is_empty(),
-                block_dns: true,
             }));
         }
     }
@@ -86,32 +86,6 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use manager::ManagerBackend;
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub use stub::ManagerBackend;
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-mod stub {
-    use std::io;
-
-    use async_trait::async_trait;
-
-    use super::super::{Op, RouteBackend, Step};
-
-    /// Placeholder so the module tree is the same everywhere; only macOS and Windows use it.
-    #[derive(Default)]
-    pub struct ManagerBackend;
-
-    #[async_trait]
-    impl RouteBackend for ManagerBackend {
-        async fn apply(&mut self, _op: Op, _step: &Step) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "route manager backend is not built for this platform",
-            ))
-        }
-    }
-}
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod manager {
@@ -238,7 +212,9 @@ mod manager {
                     Ok(())
                 }
                 #[cfg(target_os = "macos")]
-                Step::Dns { ifname, servers } => {
+                Step::Dns {
+                    ifname, servers, ..
+                } => {
                     match op {
                         Op::Add => {
                             let (ifname, servers) = (ifname.clone(), servers.clone());
@@ -298,7 +274,7 @@ mod tests {
 
     #[test]
     fn macos_uses_eight_split_routes_without_a_gateway() {
-        let plan = plan_desktop(Os::MacOs, &options(), &iface());
+        let plan = plan_desktop(Os::Mac, &options(), &iface());
         assert_eq!(dests(&plan).len(), 8);
         assert_eq!(dests(&plan)[0], "1.0.0.0/8");
         assert_eq!(dests(&plan)[7], "128.0.0.0/1");
@@ -316,11 +292,12 @@ mod tests {
     fn macos_points_the_system_resolver_at_the_next_addresses_last() {
         let mut o = options();
         o.inet6_address = vec![Prefix::parse("fdfe:dcba:9876::1/126").unwrap()];
-        let plan = plan_desktop(Os::MacOs, &o, &iface());
+        let plan = plan_desktop(Os::Mac, &o, &iface());
         assert_eq!(
             plan.steps.last(),
             Some(&Step::Dns {
                 ifname: "utun9".into(),
+                if_index: 14,
                 servers: vec![
                     "198.18.0.2".parse().unwrap(),
                     "fdfe:dcba:9876::2".parse().unwrap(),
@@ -349,11 +326,11 @@ mod tests {
     fn no_auto_route_plans_nothing_and_filters_warn() {
         let mut o = options();
         o.auto_route = false;
-        assert!(plan_desktop(Os::MacOs, &o, &iface()).steps.is_empty());
+        assert!(plan_desktop(Os::Mac, &o, &iface()).steps.is_empty());
         o.auto_route = true;
         o.exclude_uid = vec![crate::options::IdRange::single(1)];
         o.strict_route = true;
-        assert_eq!(plan_desktop(Os::MacOs, &o, &iface()).warnings.len(), 2);
+        assert_eq!(plan_desktop(Os::Mac, &o, &iface()).warnings.len(), 2);
         assert_eq!(plan_desktop(Os::Windows, &o, &iface()).warnings.len(), 1);
     }
 
@@ -369,11 +346,10 @@ mod tests {
                 if_index: 14,
                 inet4: true,
                 inet6: false,
-                block_dns: true,
             }))
         );
         assert!(
-            plan_desktop(Os::MacOs, &o, &iface())
+            plan_desktop(Os::Mac, &o, &iface())
                 .steps
                 .iter()
                 .all(|step| !matches!(step, Step::StrictRoute(_)))
@@ -450,7 +426,7 @@ mod tests {
         o.route_exclude_address = vec![Prefix::parse("0.0.0.0/0").unwrap()];
         assert_eq!(binding(&o).families, [Family::V6]);
         assert!(
-            plan_desktop(Os::MacOs, &o, &iface())
+            plan_desktop(Os::Mac, &o, &iface())
                 .steps
                 .iter()
                 .all(|step| !matches!(step, Step::InterfaceBinding(_)))
@@ -465,7 +441,7 @@ mod tests {
         o.route_address = vec![Prefix::parse("8.8.0.0/16").unwrap()];
         assert_eq!(plan_desktop(Os::Windows, &o, &iface()), Plan::default());
         assert_eq!(
-            dests(&plan_desktop(Os::MacOs, &o, &iface())),
+            dests(&plan_desktop(Os::Mac, &o, &iface())),
             ["8.8.0.0/16", "198.18.0.0/30"]
         );
     }

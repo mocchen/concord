@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use concord_common::CoreOptions;
-use concord_common::intercept::{InterceptFlow, Offer};
+use concord_common::intercept::{FlowName, InterceptFlow, Offer};
 use concord_test_support::{port_to_bind_later, tcp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,6 +23,7 @@ use tokio::time::{sleep, timeout};
 
 use super::mesh_tests::nameserver;
 use super::tests::{bare_engine, running, socks};
+#[cfg(feature = "script")]
 use super::tests::{block_index, unblock_index};
 use super::*;
 
@@ -151,7 +152,7 @@ async fn apply(engine: &Arc<Engine>) {
         selected: BTreeMap::new(),
         options: CoreOptions::default(),
     };
-    timeout(PATIENCE, engine.setup(request))
+    timeout(PATIENCE, engine.host_setup(request))
         .await
         .expect("apply hung")
         .unwrap();
@@ -173,7 +174,7 @@ async fn listening(ports: Ports) -> Listening {
 
 /// As [`listening`]; when a port answers while the core should not listen, prints that at once,
 /// then, within a few seconds and as far as it gets, the sockets `lsof` finds on the ports in any
-/// process and the listeners and DNS server the engine says it runs. They are taken after the
+/// process and the DNS server the engine says it runs. They are taken after the
 /// connect, so a pid is a lead to whose listener answered, not proof. (A test process gets no TCP
 /// lines from macOS `netstat`.)
 async fn listening_checked(engine: &Arc<Engine>, ports: Ports) -> Listening {
@@ -196,17 +197,8 @@ async fn listening_checked(engine: &Arc<Engine>, ports: Ports) -> Listening {
                 .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
                 .unwrap_or_else(|err| format!("lsof: {err}"));
             eprintln!("{sockets}");
-            let bound = engine.listeners.bound().await;
-            let dns = engine
-                .dns_server
-                .lock()
-                .await
-                .as_ref()
-                .map(|server| server.address().to_string());
-            eprintln!(
-                "running={} engine.bound={bound:?} engine.dns={dns:?}",
-                engine.is_running()
-            );
+            let dns = engine.env.dns_endpoint.get();
+            eprintln!("running={} engine.dns={dns:?}", engine.is_running());
         })
         .await;
         if gathered.is_err() {
@@ -253,56 +245,74 @@ async fn settled_tasks(engine: &Engine) -> usize {
         .expect("the engine's tasks never settled")
 }
 
+/// For a test that asserts a port is closed: it runs in a process where no other test starts a
+/// child. On macOS a child in its spawn phase may keep a reference to its parent's listener for a
+/// while, `FD_CLOEXEC` and `POSIX_SPAWN_CLOEXEC_DEFAULT` notwithstanding, so a listener closed
+/// meanwhile may still accept and its port may not bind.
+async fn alone(name: &str, test: impl Future<Output = ()>) {
+    let name = format!("engine::lifecycle_tests::{name}");
+    concord_test_support::in_test_process(&name, test).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_stop_ends_everything_engine_start_began() {
-    let (engine, ports, fetched, _home) = engine_with_every_service().await;
-    apply(&engine).await;
-    fetched.assert_goes_on("applied, never started").await;
-    let applied = settled_tasks(&engine).await;
-    assert_eq!(
-        listening_checked(&engine, ports).await,
-        Listening::DNS_ONLY,
-        "applied, never started"
-    );
+    alone("engine_stop_ends_everything_engine_start_began", async {
+        let (engine, ports, fetched, _home) = engine_with_every_service().await;
+        apply(&engine).await;
+        fetched.assert_goes_on("applied, never started").await;
+        let applied = settled_tasks(&engine).await;
+        assert_eq!(
+            listening_checked(&engine, ports).await,
+            Listening::DNS_ONLY,
+            "applied, never started"
+        );
 
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::ALL, "started");
-    let started = settled_tasks(&engine).await;
+        timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+        assert_eq!(listening(ports).await, Listening::ALL, "started");
+        let started = settled_tasks(&engine).await;
 
-    timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(
-        listening_checked(&engine, ports).await,
-        Listening::DNS_ONLY,
-        "stopped"
-    );
-    fetched.assert_goes_on("stopped").await;
-    assert_eq!(
-        settled_tasks(&engine).await,
-        applied,
-        "a task engine.start began outlived engine.stop"
-    );
+        timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+        assert_eq!(
+            listening_checked(&engine, ports).await,
+            Listening::DNS_ONLY,
+            "stopped"
+        );
+        fetched.assert_goes_on("stopped").await;
+        assert_eq!(
+            settled_tasks(&engine).await,
+            applied,
+            "a task engine.start began outlived engine.stop"
+        );
 
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::ALL, "started again");
-    assert_eq!(
-        settled_tasks(&engine).await,
-        started,
-        "a second start ran a different set of tasks"
-    );
-    timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::NONE, "shut down");
+        timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+        assert_eq!(listening(ports).await, Listening::ALL, "started again");
+        assert_eq!(
+            settled_tasks(&engine).await,
+            started,
+            "a second start ran a different set of tasks"
+        );
+        timeout(PATIENCE, engine.shutdown()).await.unwrap();
+        assert_eq!(listening(ports).await, Listening::NONE, "shut down");
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_before_the_first_apply_opens_what_the_apply_brings() {
-    let (engine, ports, _fetched, _home) = engine_with_every_service().await;
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    apply(&engine).await;
-    assert_eq!(listening(ports).await, Listening::ALL);
+    alone(
+        "a_start_before_the_first_apply_opens_what_the_apply_brings",
+        async {
+            let (engine, ports, _fetched, _home) = engine_with_every_service().await;
+            timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+            apply(&engine).await;
+            assert_eq!(listening(ports).await, Listening::ALL);
 
-    timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(listening_checked(&engine, ports).await, Listening::DNS_ONLY);
-    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+            timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+            assert_eq!(listening_checked(&engine, ports).await, Listening::DNS_ONLY);
+            timeout(PATIENCE, engine.shutdown()).await.unwrap();
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -407,7 +417,7 @@ async fn a_declined_flow_replays_the_prefix_and_dials_with_its_original_runtime(
 
     let (engine, port, home) = running("rules:\n  - MATCH,DIRECT\n").await;
     let peek = Arc::new(Peek(Notify::new()));
-    engine.shared.tunnel.set_interceptor(peek.clone());
+    engine.env.tunnel.set_interceptor(peek.clone());
     let (mut client, _) = socks(port, 1, tcp_echo().await).await;
     timeout(PATIENCE, peek.0.notified()).await.unwrap();
     std::fs::write(
@@ -490,35 +500,38 @@ async fn a_kept_alive_mitm_session_releases_the_replaced_runtime() {
 
 #[tokio::test]
 async fn shutdown_releases_dns_udp_and_tcp_ports_before_returning() {
-    let port = port_to_bind_later();
-    let home = tempfile::tempdir().unwrap();
-    let config = format!(
-        "dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  nameserver:\n    - 127.0.0.1:1\n\
-         rules:\n  - MATCH,DIRECT\n"
-    );
-    std::fs::write(home.path().join("config.yaml"), config).unwrap();
-    let engine = bare_engine();
-    engine
-        .init_async(home.path().to_str().unwrap(), 0)
-        .await
-        .unwrap();
-    apply(&engine).await;
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    assert!(
-        engine.faults.list().is_empty(),
-        "{:?}",
-        engine.faults.list()
-    );
+    alone("shutdown_releases_dns_udp_and_tcp_ports_before_returning", async {
+        let port = port_to_bind_later();
+        let home = tempfile::tempdir().unwrap();
+        let config = format!(
+            "dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  nameserver:\n    - 127.0.0.1:1\n\
+             rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(home.path().join("config.yaml"), config).unwrap();
+        let engine = bare_engine();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        apply(&engine).await;
+        timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+        assert!(
+            engine.status.services.list().is_empty(),
+            "{:?}",
+            engine.status.services.list()
+        );
 
-    timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert!(accepts(port).await, "a stop leaves dns.listen open");
-    timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    let addr = (Ipv4Addr::LOCALHOST, port);
-    let tcp =
-        std::net::TcpListener::bind(addr).expect("DNS TCP port must be free when shutdown returns");
-    let udp =
-        std::net::UdpSocket::bind(addr).expect("DNS UDP port must be free when shutdown returns");
-    drop((tcp, udp));
+        timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+        assert!(accepts(port).await, "a stop leaves dns.listen open");
+        timeout(PATIENCE, engine.shutdown()).await.unwrap();
+        let addr = (Ipv4Addr::LOCALHOST, port);
+        let tcp = std::net::TcpListener::bind(addr)
+            .expect("DNS TCP port must be free when shutdown returns");
+        let udp = std::net::UdpSocket::bind(addr)
+            .expect("DNS UDP port must be free when shutdown returns");
+        drop((tcp, udp));
+    })
+    .await;
 }
 
 async fn first_health_check_reaches_a_node_named_through_dns_listen(
@@ -597,7 +610,7 @@ async fn invalid_mitm_limits_reject_apply_without_mutating_active_mitm_or_module
     let applied_events = Arc::new(CountApplied(AtomicUsize::new(0)));
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: applied_events.clone(),
     });
@@ -605,6 +618,7 @@ async fn invalid_mitm_limits_reject_apply_without_mutating_active_mitm_or_module
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
+    engine.set_profile_controller(true);
 
     let good_cfg = "\
 mixed-port: 0
@@ -628,7 +642,7 @@ rules:
     };
     std::fs::write(home.path().join("config.yaml"), good_cfg).unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: initial_options.clone(),
@@ -667,8 +681,7 @@ rules:
                 dst: Address::new("example.test", 80),
                 dscp: 0,
             },
-            host: Some("example.test".into()),
-            sniffed: false,
+            name: FlowName::Given("example.test".into()),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::default(),
@@ -683,7 +696,7 @@ rules:
     }
     let before_cap = engine
         .mitm()
-        .query(&concord_common::exchange_query::ExchangeQuery::default())
+        .query(&concord_mitm::ExchangeQuery::default())
         .unwrap();
     assert!(before_cap.capturing);
     assert_eq!(before_cap.exchanges.len(), 1);
@@ -703,13 +716,13 @@ mitm:
 rules:
   - MATCH,DIRECT
 ";
-    let base_path = home.path().join("candidate-base.yaml");
-    std::fs::write(&base_path, "rules:\n  - MATCH,DIRECT\n").unwrap();
+    let bad_path = home.path().join("candidate.yaml");
+    std::fs::write(&bad_path, bad_cfg).unwrap();
     let err = engine
-        .setup(SetupRequest {
-            source: crate::ProfileSource::Merged {
-                path: base_path.to_str().unwrap().to_string(),
-                overlay: bad_cfg.to_string(),
+        .host_setup(SetupRequest {
+            source: crate::ProfileSource::Whole {
+                sha256: None,
+                path: bad_path.to_str().unwrap().to_string(),
             },
             selected: Default::default(),
             options: CoreOptions {
@@ -745,7 +758,7 @@ rules:
         .map(|m| m.name)
         .collect();
     assert_eq!(mods_after, vec!["mod-a".to_string()]);
-    let opts_after = engine.shared.options.current.load();
+    let opts_after = engine.env.options.current.load();
     assert!(opts_after.mitm_capture);
     assert_eq!(opts_after.mitm_trusted_ca.as_deref(), Some("aa:bb:cc"));
     assert_eq!(opts_after.test_url.as_deref(), Some("https://keep.test"));
@@ -755,7 +768,7 @@ rules:
     );
     let after_cap = engine
         .mitm()
-        .query(&concord_common::exchange_query::ExchangeQuery::default())
+        .query(&concord_mitm::ExchangeQuery::default())
         .unwrap();
     assert!(
         after_cap.capturing,
@@ -769,6 +782,7 @@ rules:
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test]
 async fn setup_as_succeeds_while_script_slot_busy_and_isolates_interleaved_module_download() {
     let empty_setup = || SetupRequest {
@@ -808,7 +822,7 @@ rules:
   - MATCH,DIRECT
 ";
     std::fs::write(home.path().join("config.yaml"), cfg1).unwrap();
-    engine.setup(empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     engine.start_listeners().await;
 
     // Occupy the sole QuickJS script slot with a live running script.
@@ -819,7 +833,7 @@ rules:
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!slow_run.is_finished());
 
-    // Real Engine::setup_as must succeed immediately while the sole slot is busy, then install
+    // Real Engine::setup must succeed immediately while the sole slot is busy, then install
     // Gen2 automatically once the busy script finishes.
     let cfg2 = "\
 mixed-port: 0
@@ -839,9 +853,9 @@ rules:
     std::fs::write(home.path().join("config.yaml"), cfg2).unwrap();
     let started = std::time::Instant::now();
     engine
-        .setup_as(Origin::Host, empty_setup())
+        .host_setup(empty_setup())
         .await
-        .expect("setup_as must commit immediately even while script pool is busy");
+        .expect("setup must commit immediately even while script pool is busy");
     assert!(started.elapsed() < Duration::from_millis(180));
 
     let slow_out = slow_run.await.unwrap().unwrap();
@@ -913,7 +927,7 @@ rules:
 "
     );
     std::fs::write(home.path().join("config.yaml"), mod_cfg1).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     timeout(PATIENCE, m1_hit_rx).await.unwrap().unwrap();
 
     // Commit a new profile while m1's remote download is still in flight.
@@ -936,7 +950,7 @@ rules:
 "
     );
     std::fs::write(home.path().join("config.yaml"), mod_cfg2).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
 
     // Release stale m1 download: it must NOT overwrite gen m2.
     let _ = m1_release_tx.send(());
@@ -1006,6 +1020,7 @@ impl concord_common::EventSink for RecordEvents {
     }
 }
 
+#[cfg(feature = "script")]
 #[tokio::test]
 async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects() {
     use concord_common::ResourcePhase;
@@ -1013,7 +1028,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     let events = Arc::new(RecordEvents(Default::default()));
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: events.clone(),
     });
@@ -1089,7 +1104,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: mod-stale\n      text: \"[Script]\\nStale = type=generic, script-path={stale_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), cfg_stale).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     engine.start_listeners().await;
     timeout(PATIENCE, stale_hit_rx).await.unwrap().unwrap();
 
@@ -1099,14 +1114,14 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: mod-old\n      text: \"[Script]\\nSharedOld = type=generic, script-path={shared_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), cfg_a).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     timeout(PATIENCE, shared_hit_rx).await.unwrap().unwrap();
 
     let cfg_b = format!(
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: mod-new\n      text: \"[Script]\\nSharedNew = type=generic, script-path={shared_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), cfg_b).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
 
     let _ = stale_rel_tx.send(());
     let _ = shared_rel_tx.send(());
@@ -1216,6 +1231,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_profile() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1287,7 +1303,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: mod-a\n      text: \"[Script]\\nOldScript = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), cfg_a).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     engine.start_listeners().await;
     timeout(PATIENCE, hit_rx).await.unwrap().unwrap();
 
@@ -1300,12 +1316,15 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     );
     std::fs::write(home.path().join("config.yaml"), cfg_b).unwrap();
     let home_dir = engine.home().unwrap();
-    let (profile_b, _) =
-        crate::apply::read_profile(&engine.shared, &home_dir, crate::apply::Source::Working)
-            .await
-            .unwrap()
-            .unwrap();
-    let limits_b = engine.mitm().resolve_limits(&profile_b.mitm).unwrap();
+    let crate::apply::Read {
+        profile: profile_b, ..
+    } = crate::apply::read_profile(&engine.env, &home_dir, crate::apply::Source::Working, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let limits_b = concord_mitm::resolve_limits(profile_b.mitm.limits, None)
+        .unwrap()
+        .0;
     let term_b = engine.mitm().snapshot_active().unwrap();
     let trust_b = engine.mitm().current_mitm().unwrap().current_trust();
     let prep_b = engine
@@ -1316,7 +1335,8 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
             profile_b.modules,
             limits_b,
             trust_b,
-            engine.shared.proxy_tasks.tasks(),
+            Default::default(),
+            engine.env.proxy_tasks.tasks(),
         )
         .await
         .unwrap();
@@ -1370,6 +1390,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_compile() {
     use concord_config::mitm::modules::{MANAGED_DIR, MITM_DIR};
@@ -1418,7 +1439,7 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: mod-ver\n      text: \"[Script]\\nVer = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), &cfg).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     engine.start_listeners().await;
 
     let out1 = timeout(PATIENCE, async {
@@ -1508,7 +1529,7 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     let out = timeout(PATIENCE, async {
         loop {
             if let Ok(out) = engine.mitm().run_script("Ver").await {
@@ -1529,11 +1550,11 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
         cfg.replace("enable: true", "enable: false"),
     )
     .unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
     wait_settled(Arc::clone(&engine)).await;
     std::fs::write(home.path().join("config.yaml"), &cfg).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     let out = timeout(PATIENCE, async {
         loop {
             if let Ok(out) = engine.mitm().run_script("Ver").await {
@@ -1582,8 +1603,7 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
         };
         InterceptFlow {
             meta,
-            host: Some(concord_common::Host::from("example.test")),
-            sniffed: false,
+            name: FlowName::Given("example.test".into()),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::start(),
@@ -1628,7 +1648,7 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
         "mixed-port: 0\nmitm:\n  enable: true\n  hostname:\n    - example.test\n  modules:\n    - name: mod-big\n      text: \"[Map Local]\\n^http://example\\\\.test/big data={big_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), cfg_with_big).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     engine.start_listeners().await;
 
     let store = engine.mitm().resource_store().unwrap();
@@ -1682,7 +1702,7 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
     let cfg_empty =
         "mixed-port: 0\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n";
     std::fs::write(home.path().join("config.yaml"), cfg_empty).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     timeout(PATIENCE, async {
         while store.stored(&big_url).is_some() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1714,15 +1734,18 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
     drop(store);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 
-    // Reopening the home sweeps the unreferenced file.
+    // The first apply of the next run removes the unreferenced file.
+    std::fs::write(home.path().join("config.yaml"), "mixed-port: 0\n").unwrap();
     let engine2 = bare_engine();
     engine2
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
+    assert!(big_disk.exists());
+    engine2.host_setup(empty_setup()).await.unwrap();
     assert!(
         !big_disk.exists(),
-        "the next open must remove the unreferenced file"
+        "the next run must remove the unreferenced file"
     );
     timeout(PATIENCE, engine2.shutdown()).await.unwrap();
 }
@@ -1785,7 +1808,7 @@ async fn ordered_events_preserves_fifo_across_mitm_callback_apply_and_select_and
     });
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: sink.clone(),
     });
@@ -1836,12 +1859,12 @@ rules:
     }
 
     std::fs::write(home.path().join("config.yaml"), &cfg1).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     timeout(PATIENCE, cb_in_rx).await.unwrap().unwrap();
     timeout(PATIENCE, hit_rx).await.unwrap().unwrap();
 
     std::fs::write(home.path().join("config.yaml"), cfg2).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     engine.select("G", "REJECT").await.unwrap();
     let _ = rel_tx.send(());
     let _ = cb_rel_tx.send(());
@@ -1906,7 +1929,7 @@ async fn ordered_events_delivers_applied_then_selected_in_sequence() {
     let sink = Arc::new(StateSink(Default::default()));
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: sink.clone(),
     });
@@ -1996,7 +2019,7 @@ async fn a_cancelled_setup_changes_nothing_and_a_failed_download_keeps_its_sourc
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-fail\n      text: \"[Script]\\nF = type=generic, script-path={over_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home.path().join("config.yaml"), cfg_fail).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     let failure = timeout(PATIENCE, async {
         loop {
             let status = engine.mitm().module_status().unwrap();
@@ -2050,7 +2073,7 @@ rules:
     let held = Arc::strong_count(&gate);
     let waiting_setup = tokio::spawn({
         let e = engine.clone();
-        async move { e.setup_as(Origin::Host, empty_setup()).await }
+        async move { e.host_setup(empty_setup()).await }
     });
     wait_for_clone(&gate, held)
         .await
@@ -2075,12 +2098,14 @@ rules:
     )
     .unwrap();
     let home_dir = engine.home().unwrap();
-    let (profile, _) =
-        crate::apply::read_profile(&engine.shared, &home_dir, crate::apply::Source::Working)
+    let crate::apply::Read { profile, .. } =
+        crate::apply::read_profile(&engine.env, &home_dir, crate::apply::Source::Working, false)
             .await
             .unwrap()
             .unwrap();
-    let limits = engine.mitm().resolve_limits(&profile.mitm).unwrap();
+    let limits = concord_mitm::resolve_limits(profile.mitm.limits, None)
+        .unwrap()
+        .0;
     let staged = engine
         .mitm()
         .prepare_apply(
@@ -2089,13 +2114,14 @@ rules:
             profile.modules,
             limits,
             engine.mitm().current_mitm().unwrap().current_trust(),
-            engine.shared.proxy_tasks.tasks(),
+            Default::default(),
+            engine.env.proxy_tasks.tasks(),
         )
         .await
         .unwrap();
     drop(staged);
     assert_eq!(engine.mitm().module_status().unwrap()[0].name, "m-fail");
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     assert_eq!(engine.mitm().module_status().unwrap()[0].name, "m-next");
 
     // 4. A switch to home B waits for the gate and closes old store A.
@@ -2106,7 +2132,7 @@ rules:
     let other_path = other_home.path().to_str().unwrap().to_string();
     let switch_task = tokio::spawn(async move { switch_engine.init_async(&other_path, 42).await });
     timeout(PATIENCE, async {
-        while engine.state.try_lock().is_ok() {
+        while engine.config.turn.try_lock().is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -2149,6 +2175,7 @@ fn seed_fetched(home: &std::path::Path, url: &str, content: &str) {
     .unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setup_cancelled_before_handover_preserves_old_services_options_and_events() {
     use concord_common::{Change, CoreEvent, EventSink};
@@ -2162,12 +2189,12 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
     impl AppliedCounter {
         async fn wait_fifo(&self, engine: &Engine) {
             {
-                let mut seq = engine.intent.lock().await;
+                let mut seq = engine.config.changes.lock().await;
                 let fence = Change::Selected {
                     group: String::new(),
                     proxy: String::new(),
                 };
-                engine.publish_change(&mut seq, Origin::Host, fence);
+                seq.publish(Origin::Host, fence);
             }
             timeout(PATIENCE, self.drained.notified())
                 .await
@@ -2197,7 +2224,7 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
     let engine = Engine::new(EngineConfig {
         platform: Arc::new(concord_platform::NativePlatform::new()),
         sink: events.clone(),
-        android: false,
+        host: crate::HostProfile::native(),
     });
     let home = tempfile::tempdir().unwrap();
     seed_fetched(home.path(), "https://old.test/old.js", "$done({ old: 1 });");
@@ -2225,29 +2252,28 @@ rules:
     };
     std::fs::write(home.path().join("config.yaml"), cfg_old).unwrap();
     engine
-        .setup_as(
-            Origin::Host,
-            SetupRequest {
-                source: crate::ProfileSource::Working,
-                selected: Default::default(),
-                options: old_opts.clone(),
-            },
-        )
+        .host_setup(SetupRequest {
+            source: crate::ProfileSource::Working,
+            selected: Default::default(),
+            options: old_opts.clone(),
+        })
         .await
         .unwrap();
     events.wait_fifo(&engine).await;
     let applied_before = events.applied.load(Ordering::SeqCst);
     assert_eq!(applied_before, 1, "initial Applied event delivered");
     let old_stop = engine
-        .state
+        .config
+        .turn
         .lock()
         .await
+        .applied
         .as_ref()
         .expect("old Applied active")
         .stop
         .clone();
 
-    // Cancelling setup_as while it waits on the gate leaves old services, old options
+    // Cancelling setup while it waits on the gate leaves old services, old options
     // (capture & trusted CA) and host events completely unchanged.
     std::fs::write(
         home.path().join("config.yaml"),
@@ -2268,14 +2294,11 @@ rules:
     let waiting = tokio::spawn({
         let e = Arc::clone(&engine);
         async move {
-            e.setup_as(
-                Origin::Host,
-                SetupRequest {
-                    source: crate::ProfileSource::Working,
-                    selected: Default::default(),
-                    options: cancel_opts,
-                },
-            )
+            e.host_setup(SetupRequest {
+                source: crate::ProfileSource::Working,
+                selected: Default::default(),
+                options: cancel_opts,
+            })
             .await
         }
     });
@@ -2307,7 +2330,7 @@ rules:
         "cancelled setup waiting on gate must not mutate mitm_trusted_ca"
     );
     assert_eq!(
-        engine.shared.options.current.load().test_url.as_deref(),
+        engine.env.options.current.load().test_url.as_deref(),
         Some("http://127.0.0.1:1/old")
     );
     assert_eq!(events.applied.load(Ordering::SeqCst), applied_before);
@@ -2338,8 +2361,6 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
 
     let canary_name = stored_name("https://canary.test/unreferenced.js", b"canary");
     let canary_path = home_a.path().join(MANAGED_DIR).join(&canary_name);
-    std::fs::create_dir_all(home_a.path().join(MANAGED_DIR)).unwrap();
-    std::fs::write(&canary_path, b"canary").unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port_a = listener.local_addr().unwrap().port();
@@ -2366,8 +2387,10 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
         "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: m-a\n      text: \"[Script]\\nA = type=generic, script-path={url_a}\\n\"\nrules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(home_a.path().join("config.yaml"), cfg_a).unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     timeout(PATIENCE, dl_in_rx).await.unwrap().unwrap();
+    std::fs::create_dir_all(home_a.path().join(MANAGED_DIR)).unwrap();
+    std::fs::write(&canary_path, b"canary").unwrap();
 
     let index_a_before = std::fs::read(home_a.path().join("mitm/module-resources.json")).ok();
     engine
@@ -2437,7 +2460,7 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
     .unwrap();
     let stale_setup = tokio::spawn({
         let e = Arc::clone(&engine);
-        async move { e.setup_as(Origin::Host, empty_setup()).await }
+        async move { e.host_setup(empty_setup()).await }
     });
     timeout(PATIENCE, prep_in_rx).await.unwrap().unwrap();
     assert!(Arc::ptr_eq(
@@ -2514,9 +2537,7 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
         let setup_task = tokio::spawn({
             let e = Arc::clone(&engine);
             async move {
-                e.setup_as(
-                    Origin::Host,
-                    SetupRequest {
+                e.host_setup(SetupRequest {
                         source: crate::ProfileSource::Working,
                         selected: Default::default(),
                         options: CoreOptions::default(),
@@ -2600,7 +2621,7 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
         let engine = Arc::clone(engine);
         async move {
             timeout(PATIENCE, async {
-                while engine.state.try_lock().is_err() {
+                while engine.config.turn.try_lock().is_err() {
                     sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -2629,7 +2650,7 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
         ),
     )
     .unwrap();
-    engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
+    engine.host_setup(empty_setup()).await.unwrap();
     let store_a = engine.mitm().resource_store().unwrap();
     timeout(PATIENCE, async {
         while store_a.stored(&url_a).is_none() {
@@ -2671,7 +2692,7 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
 async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
     let events = Arc::new(RecordEvents(Default::default()));
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: events.clone(),
     });
@@ -2696,20 +2717,17 @@ async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
     let setup_task = tokio::spawn({
         let e = Arc::clone(&engine);
         async move {
-            e.setup_as(
-                Origin::Host,
-                SetupRequest {
-                    source: crate::ProfileSource::Working,
-                    selected: Default::default(),
-                    options: CoreOptions::default(),
-                },
-            )
+            e.host_setup(SetupRequest {
+                source: crate::ProfileSource::Working,
+                selected: Default::default(),
+                options: CoreOptions::default(),
+            })
             .await
         }
     });
     timeout(PATIENCE, read_in_rx).await.unwrap().unwrap();
 
-    // A switch to B asked for after setup_as read home A's config waits for that setup.
+    // A switch to B asked for after setup read home A's config waits for that setup.
     let switch = super::commit_tests::init_behind_commit(&engine, home_b.path(), 1).await;
     assert_eq!(engine.home().unwrap().root(), home_a.path());
     let _ = read_rel_tx.send(());
@@ -2745,35 +2763,27 @@ async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
         "home B's resource index must not name home A's resources: {index_b}"
     );
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    // After shutdown clears the active MITM term, snapshot_active must fail with closed (never
-    // return None and skip MITM installation).
     let snap_err = engine
         .mitm()
         .snapshot_active()
         .err()
-        .expect("snapshot_active after shutdown must return Err(closed), never skip");
+        .expect("no MITM term is left after a shutdown");
     assert!(
-        snap_err.to_string().contains("closed"),
-        "expected closed error from snapshot_active after shutdown, got: {snap_err}"
+        snap_err.to_string().contains(NOT_INITIALIZED),
+        "expected not initialized error from snapshot_active after shutdown, got: {snap_err}"
     );
-    assert!(
-        engine.home().is_none(),
-        "home must be cleared with active term on shutdown"
-    );
+    assert!(engine.home().is_none(), "home must be cleared on shutdown");
     let public_setup_err = engine
-        .setup_as(
-            Origin::Host,
-            SetupRequest {
-                source: crate::ProfileSource::Working,
-                selected: Default::default(),
-                options: CoreOptions::default(),
-            },
-        )
+        .host_setup(SetupRequest {
+            source: crate::ProfileSource::Working,
+            selected: Default::default(),
+            options: CoreOptions::default(),
+        })
         .await
-        .expect_err("public setup_as after shutdown must return Err");
+        .expect_err("public setup after shutdown must return Err");
     assert!(
         public_setup_err.to_string().contains(NOT_INITIALIZED),
-        "expected not initialized error from public setup_as after shutdown, got: {public_setup_err}"
+        "expected not initialized error from public setup after shutdown, got: {public_setup_err}"
     );
 }
 
@@ -2802,14 +2812,11 @@ async fn a_home_switch_waits_for_a_setup_that_has_read_its_profile() {
     let setup_task = tokio::spawn({
         let e = Arc::clone(&engine);
         async move {
-            e.setup_as(
-                Origin::Host,
-                SetupRequest {
-                    source: crate::ProfileSource::Working,
-                    selected: Default::default(),
-                    options: CoreOptions::default(),
-                },
-            )
+            e.host_setup(SetupRequest {
+                source: crate::ProfileSource::Working,
+                selected: Default::default(),
+                options: CoreOptions::default(),
+            })
             .await
         }
     });
@@ -2870,7 +2877,7 @@ async fn dropping_tunnel_assoc_handle_without_close_tears_down_session_and_count
     let echo = concord_test_support::udp_echo().await;
     let (engine, _port, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
     let assoc = engine
-        .shared
+        .env
         .tunnel
         .open_udp_assoc()
         .expect("Tunnel must provide UdpAssoc handle");
@@ -2952,8 +2959,7 @@ async fn an_apply_hands_the_hosts_trust_to_the_section_it_publishes() {
             dst: Address::new("example.test", 443),
             dscp: 0,
         },
-        host: Some("example.test".into()),
-        sniffed: false,
+        name: FlowName::Given("example.test".into()),
         dst_ip: None,
         port: 443,
         timing: ConnTiming::default(),
@@ -2973,17 +2979,14 @@ async fn an_apply_hands_the_hosts_trust_to_the_section_it_publishes() {
     for (in_config, trusted, decrypts) in cases {
         write(&cfg.replace(&pin, in_config));
         engine
-            .setup_as(
-                Origin::Host,
-                SetupRequest {
-                    source: crate::ProfileSource::Working,
-                    selected: Default::default(),
-                    options: CoreOptions {
-                        mitm_trusted_ca: Some(trusted.to_string()),
-                        ..CoreOptions::default()
-                    },
+            .host_setup(SetupRequest {
+                source: crate::ProfileSource::Working,
+                selected: Default::default(),
+                options: CoreOptions {
+                    mitm_trusted_ca: Some(trusted.to_string()),
+                    ..CoreOptions::default()
                 },
-            )
+            })
             .await
             .unwrap();
         let interceptor = engine.mitm().interceptor().expect("MITM interceptor");
@@ -3008,23 +3011,20 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     let cfg = "mixed-port: 0\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n";
     std::fs::write(home_a.path().join("config.yaml"), cfg).unwrap();
     engine
-        .setup_as(
-            Origin::Host,
-            SetupRequest {
-                source: crate::ProfileSource::Working,
-                selected: Default::default(),
-                options: CoreOptions {
-                    mitm_capture: true,
-                    mitm_trusted_ca: Some("AA:BB:CC:DD".to_string()),
-                    ..CoreOptions::default()
-                },
+        .host_setup(SetupRequest {
+            source: crate::ProfileSource::Working,
+            selected: Default::default(),
+            options: CoreOptions {
+                mitm_capture: true,
+                mitm_trusted_ca: Some("AA:BB:CC:DD".to_string()),
+                ..CoreOptions::default()
             },
-        )
+        })
         .await
         .unwrap();
     assert!(engine.mitm().capture_option());
     assert!(engine.mitm().current_mitm().unwrap().capture_enabled());
-    // A setup_as on home A that turns capture OFF and updates trusted_ca pauses holding the
+    // A setup on home A that turns capture OFF and updates trusted_ca pauses holding the
     // config guard; init_async(home_b) queues behind it; once the setup is released, B MUST read
     // the updated settings at publish time (never stale values).
     let store_a = engine.mitm().resource_store().unwrap();
@@ -3036,18 +3036,15 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     let setup_task = tokio::spawn({
         let e = Arc::clone(&engine);
         async move {
-            e.setup_as(
-                Origin::Host,
-                SetupRequest {
-                    source: crate::ProfileSource::Working,
-                    selected: Default::default(),
-                    options: CoreOptions {
-                        mitm_capture: false,
-                        mitm_trusted_ca: Some("11:22:33:44".to_string()),
-                        ..CoreOptions::default()
-                    },
+            e.host_setup(SetupRequest {
+                source: crate::ProfileSource::Working,
+                selected: Default::default(),
+                options: CoreOptions {
+                    mitm_capture: false,
+                    mitm_trusted_ca: Some("11:22:33:44".to_string()),
+                    ..CoreOptions::default()
                 },
-            )
+            })
             .await
         }
     });
@@ -3060,7 +3057,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
         .await
         .unwrap()
         .unwrap()
-        .expect("setup_as updating capture/trusted_ca succeeded");
+        .expect("setup updating capture/trusted_ca succeeded");
     timeout(PATIENCE, switch_task)
         .await
         .unwrap()
@@ -3069,7 +3066,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
 
     assert!(
         !engine.mitm().capture_option(),
-        "service capture option must reflect setup_as turning capture off"
+        "service capture option must reflect setup turning capture off"
     );
     let mitm_b = engine.mitm().current_mitm().unwrap();
     assert!(
@@ -3100,6 +3097,13 @@ async fn an_init_naming_the_home_through_a_link_keeps_its_store_and_files() {
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
+    std::fs::write(home.path().join("config.yaml"), "mixed-port: 0\n").unwrap();
+    let setup = || SetupRequest {
+        source: crate::ProfileSource::Working,
+        selected: Default::default(),
+        options: CoreOptions::default(),
+    };
+    engine.host_setup(setup()).await.unwrap();
     let store = engine.mitm().resource_store().unwrap();
     // As a refresh leaves a file it has put in place and not yet named in the index.
     std::fs::create_dir_all(home.path().join(MANAGED_DIR)).unwrap();
@@ -3111,6 +3115,7 @@ async fn an_init_naming_the_home_through_a_link_keeps_its_store_and_files() {
     std::os::unix::fs::symlink(home.path(), &link).unwrap();
 
     engine.init_async(link.to_str().unwrap(), 0).await.unwrap();
+    engine.host_setup(setup()).await.unwrap();
 
     assert!(
         Arc::ptr_eq(&store, &engine.mitm().resource_store().unwrap()),
@@ -3214,15 +3219,18 @@ async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
         ),
     )
     .unwrap();
-    engine.setup(super::tests::setup_request()).await.unwrap();
+    engine
+        .host_setup(super::tests::setup_request())
+        .await
+        .unwrap();
     let index = home.path().join("mitm/module-resources.json");
     let before = std::fs::read_to_string(&index).unwrap();
     assert!(before.contains(url), "{before}");
 
-    std::fs::remove_file(home.path().join("config.yaml")).unwrap();
-    std::fs::create_dir(home.path().join("config.yaml")).unwrap();
+    std::fs::remove_file(home.path().join("accepted.json")).unwrap();
+    std::fs::create_dir(home.path().join("accepted.json")).unwrap();
     let refused = engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: crate::ProfileSource::Text(
                 b"mixed-port: 0\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n"
                     .to_vec(),
@@ -3230,7 +3238,10 @@ async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
             ..super::tests::setup_request()
         })
         .await;
-    assert!(refused.is_err(), "the working profile cannot be written");
+    assert!(
+        refused.is_err(),
+        "what the profile was accepted as cannot be saved"
+    );
     assert_eq!(
         std::fs::read_to_string(&index).unwrap(),
         before,
@@ -3258,7 +3269,7 @@ async fn of_two_overlapping_setups_the_one_admitted_later_stays() {
         let source = crate::ProfileSource::Text(text(module));
         tokio::spawn(async move {
             engine
-                .setup(SetupRequest {
+                .host_setup(SetupRequest {
                     source,
                     ..super::tests::setup_request()
                 })
@@ -3273,12 +3284,12 @@ async fn of_two_overlapping_setups_the_one_admitted_later_stays() {
     let first = setup("m-first");
     timeout(PATIENCE, read_rx).await.unwrap().unwrap();
     assert!(
-        engine.state.try_lock().is_err(),
+        engine.config.turn.try_lock().is_err(),
         "a setup let go of the config before committing"
     );
-    let holders = Arc::strong_count(&engine.state);
+    let holders = Arc::strong_count(&engine.config.turn);
     let second = setup("m-second");
-    wait_for_clone(&engine.state, holders)
+    wait_for_clone(&engine.config.turn, holders)
         .await
         .expect("the second setup did not queue for the config");
     resume_tx.send(()).unwrap();
@@ -3286,10 +3297,81 @@ async fn of_two_overlapping_setups_the_one_admitted_later_stays() {
         timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
     }
 
-    assert_eq!(
-        std::fs::read(home.path().join("config.yaml")).unwrap(),
-        text("m-second")
-    );
+    assert!(super::commit_tests::saved_with(&engine, "name: m-second"));
     assert_eq!(engine.mitm().module_status().unwrap()[0].name, "m-second");
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_local_map_file_applied_again_is_answered_from_the_last_apply() {
+    use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
+
+    let flow = || InterceptFlow {
+        meta: FlowMeta {
+            dscp: 0,
+            network: Network::Tcp,
+            inbound: InboundInfo::new(InboundKind::Http),
+            src: SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+            dst: Address::new("example.test", 80),
+        },
+        name: FlowName::Given("example.test".into()),
+        dst_ip: None,
+        port: 80,
+        timing: ConnTiming::start(),
+        dns_queries: Vec::new(),
+    };
+    let home = tempfile::tempdir().unwrap();
+    let resources = home
+        .path()
+        .join(concord_config::mitm::modules::RESOURCES_DIR);
+    std::fs::create_dir_all(&resources).unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "mixed-port: 0\nmitm:\n  enable: true\n  hostname:\n    - example.test\n  map-local:\n    - '^http://example\\.test/big data=big.bin'\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let engine = bare_engine();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    let request = || SetupRequest {
+        source: crate::ProfileSource::Working,
+        selected: Default::default(),
+        options: CoreOptions::default(),
+    };
+    for (applied, fill) in b"ab".iter().copied().enumerate() {
+        // Larger than a piece held in memory, so it is answered from the saved body's range.
+        let payload = vec![fill; 48 * 1024];
+        std::fs::write(resources.join("big.bin"), &payload).unwrap();
+        engine.host_setup(request()).await.unwrap();
+        if applied == 0 {
+            engine.start_listeners().await;
+        }
+        let mut wire = Vec::new();
+        let answered = timeout(PATIENCE, async {
+            loop {
+                let (mut client, side) = tokio::io::duplex(64 * 1024);
+                let req = b"GET /big HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+                let offer = serve_mitm(&engine, flow(), side, req);
+                wire.clear();
+                let read = timeout(Duration::from_secs(1), client.read_to_end(&mut wire)).await;
+                offer.abort();
+                if read.is_ok() && chunked_body(&wire).as_ref() == Some(&payload) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        let head = String::from_utf8_lossy(&wire[..wire.len().min(200)]).into_owned();
+        let present = resources.join("big.bin").is_file();
+        let warnings: Vec<String> = engine.warnings().iter().map(|w| format!("{w:?}")).collect();
+        let status = format!("{:?}", engine.mitm().module_status());
+        assert!(
+            answered.is_ok(),
+            "apply {applied} answered {head:?}: {present} {warnings:?} {status}"
+        );
+    }
+    engine.shutdown().await;
 }

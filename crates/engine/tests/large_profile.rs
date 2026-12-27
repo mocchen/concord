@@ -115,7 +115,7 @@ fn stages_of_a_large_profile() {
     runtime.block_on(async {
         let engine = Engine::new(EngineConfig {
             sink: Arc::new(NoEvents),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
         engine
@@ -124,11 +124,8 @@ fn stages_of_a_large_profile() {
             .unwrap();
         report("engine");
         engine
-            .setup(SetupRequest {
-                source: concord_engine::ProfileSource::Merged {
-                    path: path.clone(),
-                    overlay: "mixed-port: 0\n".to_string(),
-                },
+            .host_setup(SetupRequest {
+                source: concord_engine::ProfileSource::Whole { path, sha256: None },
                 selected: Default::default(),
                 options: Default::default(),
             })

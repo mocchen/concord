@@ -10,16 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
+use concord_common::session_slot::SessionSlot;
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
 use concord_config::proxy::{ProxyDef, ShadowQuicOpts};
 use concord_quic::{
     BbrProfile, Brutal, CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, SharedConn,
     SwitchFactory, Transport, bbr_factory, bbr_window, io_error, or_default,
 };
 use quinn::VarInt;
-use quinn::congestion::ControllerFactory;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
@@ -31,8 +29,7 @@ use self::wire::{
 };
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{Crypto, LinkTransport, QuicLink};
-use crate::session_slot::SessionSlot;
+use crate::quic::{Crypto, LinkTransport, QuicLink, bbr_profile, controller};
 use crate::util::parse_bps;
 use concord_tls::JlsAuth;
 
@@ -192,6 +189,10 @@ impl Outbound for ShadowQuic {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let (_conn, stream) = self.open(cx, CONNECT, dst).await?;
         Ok(Box::new(stream))
@@ -229,23 +230,11 @@ impl Outbound for ShadowQuic {
     }
 }
 
-pub(crate) fn controller(
-    name: &str,
-    window: u64,
-    profile: BbrProfile,
-) -> Arc<dyn ControllerFactory + Send + Sync> {
-    match name {
-        "new_reno" => Arc::new(concord_quic::new_reno()),
-        "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => bbr_factory(profile, window),
-        _ => Arc::new(concord_quic::cubic()),
-    }
-}
-
 fn datagram_frame(opts: &ShadowQuicOpts) -> u64 {
     or_default(opts.max_datagram_frame_size, DEFAULT_FRAME)
 }
 
-fn transport(opts: &ShadowQuicOpts) -> Transport {
+fn transport(opts: &ShadowQuicOpts, limit: Option<concord_common::QuicWindowLimit>) -> Transport {
     Transport {
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
         conn_window: or_default(opts.recv_window, CONN_WINDOW),
@@ -257,6 +246,7 @@ fn transport(opts: &ShadowQuicOpts) -> Transport {
         streams: Some(or_default(opts.max_open_streams, DEFAULT_STREAMS)),
         mtu_discovery: !opts.disable_mtu_discovery,
         congestion: None,
+        limit,
     }
 }
 
@@ -303,11 +293,7 @@ pub(crate) fn build(
     let jls = JlsClient::new(user, &alpn)
         .map_err(|err| BuildError::invalid(format!("shadowquic tls: {err}")))?;
     let window = bbr_window(opts.cwnd);
-    let initial = controller(
-        &opts.congestion_controller,
-        window,
-        BbrProfile::parse(&opts.bbr_profile),
-    );
+    let initial = controller(&opts.congestion_controller, &opts.bbr_profile, opts.cwnd);
     let link = QuicLink {
         egress: Egress::new(&def.name, &def.common),
         server: Address::new(&opts.server, opts.port),
@@ -318,7 +304,7 @@ pub(crate) fn build(
         }),
         crypto: Crypto::Custom(Arc::new(jls)),
         transport: LinkTransport::Switchable {
-            transport: transport(opts),
+            transport: transport(opts, ctx.quic_windows),
             initial,
         },
         obfs: ObfsSpec::None,
@@ -328,14 +314,14 @@ pub(crate) fn build(
     Ok(Arc::new(ShadowQuic {
         info: link
             .egress
-            .info(OutboundKind::ShadowQuic, &opts.server, opts.port, true),
+            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
         link,
         settings: Settings {
             over_stream: opts.udp_over_stream,
             up: parse_bps(&opts.up),
             down: parse_bps(&opts.down),
             bbr_window: window,
-            profile: BbrProfile::parse(&opts.bbr_profile),
+            profile: bbr_profile(&opts.bbr_profile),
         },
         current: SessionSlot::default(),
     }))

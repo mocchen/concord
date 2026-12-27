@@ -37,6 +37,22 @@ rules:
   - MATCH,G
 ";
 
+/// The home's `config.yaml`, applied whole.
+fn whole(home: &std::path::Path) -> ConfigApplyParams {
+    whole_with(home, ApplySetup::default())
+}
+
+/// The home's `config.yaml`, applied whole with `setup`.
+fn whole_with(home: &std::path::Path, setup: ApplySetup) -> ConfigApplyParams {
+    ConfigApplyParams {
+        source: ApplySource::Whole {
+            sha256: None,
+            path: home.join("config.yaml").to_str().unwrap().to_string(),
+            setup,
+        },
+    }
+}
+
 struct Rig {
     control: Arc<Control>,
     bus: Arc<EventBus>,
@@ -57,7 +73,7 @@ impl Rig {
         let bus = EventBus::new();
         let engine = Engine::new(EngineConfig {
             sink: bus.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
         let control = Control::new(
@@ -90,10 +106,7 @@ impl Rig {
                 .await
                 .unwrap();
         } else {
-            control
-                .config_apply(ConfigApplyParams::default())
-                .await
-                .unwrap();
+            control.config_apply(whole(dir.path())).await.unwrap();
         }
         let stop = CancellationToken::new();
         let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
@@ -353,7 +366,7 @@ async fn an_embedded_core_ignores_the_profiles_allowed_origins_and_notes_it() {
     let rig = Rig::with_profile(false, &format!("{PROFILE}{LISTED_CORS}")).await;
     let applied = rig
         .control
-        .config_apply(ConfigApplyParams::default())
+        .config_apply(whole(rig._dir.path()))
         .await
         .unwrap();
     assert!(
@@ -776,7 +789,7 @@ async fn a_stopped_controller_returns_only_after_its_sessions_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_controller_outlives_an_engine_stop() {
     let rig = Rig::new(false).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     rig.control.engine_stop(Empty {}).await.unwrap();
     assert_eq!(rig.call("GET", "/proxies", None).await.status, 200);
     rig.control.shutdown().await;
@@ -1304,7 +1317,7 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
         &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
     )
     .await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let empty = rig.call("GET", "/connections", None).await.json();
     assert_eq!(empty["connections"], json!([]));
@@ -1427,7 +1440,7 @@ async fn connections_rest_and_ws_emit_matching_wire_bytes() {
         &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
     )
     .await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let empty_reply = rig.call("GET", "/connections", None).await;
     assert_eq!(empty_reply.status, 200);
@@ -1816,7 +1829,7 @@ async fn rules_extra_counts_hits_and_misses_and_patch_disable_toggles_until_relo
            - MATCH,DIRECT\n"
     );
     let rig = Rig::with_profile(true, &profile).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let initial = rig.call("GET", "/rules", None).await.json();
     let r0 = &initial["rules"][0]["extra"];
@@ -1961,7 +1974,7 @@ async fn embedded_controller_allows_patch_rules_disable() {
            - MATCH,DIRECT\n"
     );
     let rig = Rig::with_profile(false, &profile).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let disable = rig
         .call("PATCH", "/rules/disable", Some(json!({ "0": true })))
@@ -2038,13 +2051,16 @@ async fn a_rotated_secret_takes_effect() {
     let rig = Rig::new(false).await;
     takes_the_new_secret(&rig, "tightened", async {
         rig.control
-            .config_apply(ConfigApplyParams {
-                host: Some(HostSettings {
-                    secret: Some("tightened".into()),
-                    ..HostSettings::default()
-                }),
-                ..ConfigApplyParams::default()
-            })
+            .config_apply(whole_with(
+                rig._dir.path(),
+                ApplySetup {
+                    host: Some(HostSettings {
+                        secret: Some("tightened".into()),
+                        ..HostSettings::default()
+                    }),
+                    ..ApplySetup::default()
+                },
+            ))
             .await
             .unwrap();
     })
@@ -2107,4 +2123,342 @@ async fn a_dashboard_reload_beside_a_profile_load_leaves_the_controller_to_the_l
     }
     rig.stop.cancel();
     rig.served.await.unwrap();
+}
+
+/// Holds every request until `release` is cancelled, then answers it with what no database is.
+async fn held_server() -> (
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    CancellationToken,
+) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (asked, requests) = tokio::sync::mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let held = release.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let asked = asked.clone();
+            let held = held.clone();
+            tokio::spawn(async move {
+                if !read_http_head(&mut stream).await {
+                    return;
+                }
+                let _ = asked.send(());
+                held.cancelled().await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, requests, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_geo_update_is_answered_with_its_own_outcome() {
+    use concord_common::EventSink as _;
+
+    let (server, mut asked, release) = held_server().await;
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+geox-url: {{mmdb: 'http://{server}/m', asn: 'http://{server}/a', geosite: 'http://{server}/g'}}
+rules:
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+    let auth = format!("Bearer {}", rig.secret);
+    let port = rig.port;
+    let mut post = tokio::spawn(async move {
+        raw(
+            port,
+            "POST",
+            "/configs/geo",
+            &[("Authorization", &auth)],
+            None,
+        )
+        .await
+    });
+    for _ in 0..3 {
+        timeout(PATIENCE, asked.recv()).await.unwrap().unwrap();
+    }
+
+    for kind in ["MMDB", "ASN", "GEOSITE"] {
+        rig.bus.publish(concord_common::CoreEvent::Resource(
+            concord_common::ResourceUpdate {
+                kind: concord_common::ResourceKind::Geo,
+                name: kind.into(),
+                phase: concord_common::ResourcePhase::Updated,
+            },
+        ));
+    }
+    assert!(
+        timeout(Duration::from_millis(500), &mut post)
+            .await
+            .is_err(),
+        "another update's outcome answered for downloads that have not finished"
+    );
+
+    release.cancel();
+    let reply = timeout(PATIENCE, post).await.unwrap().unwrap();
+    assert_eq!(reply.status, 500, "{}", reply.body);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_provider_keeps_a_profile_node_that_a_provider_node_hides() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let node = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve_http_connect_204(stream));
+        }
+    });
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+proxies:
+  - {{name: shared, type: http, server: 127.0.0.1, port: {node}}}
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - {{name: shared, type: socks5, server: 127.0.0.1, port: 1}}
+proxy-groups:
+  - {{name: G, type: select, use: [sub]}}
+rules:
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+
+    let own = |provider: &Value| {
+        let members = provider["proxies"].as_array().unwrap();
+        let found = members.iter().find(|member| member["name"] == "shared");
+        found.map(|member| member["type"].clone())
+    };
+    let provider = rig.call("GET", "/providers/proxies/default", None).await;
+    assert_eq!(
+        own(&provider.json()),
+        Some(json!("Http")),
+        "{}",
+        provider.body
+    );
+    let all = rig.call("GET", "/providers/proxies", None).await.json();
+    assert_eq!(own(&all["providers"]["default"]), Some(json!("Http")));
+    let member = rig
+        .call("GET", "/providers/proxies/default/shared", None)
+        .await;
+    assert_eq!(member.status, 200, "{}", member.body);
+    assert_eq!(member.json()["type"], "Http");
+    let delay = rig
+        .call(
+            "GET",
+            "/providers/proxies/default/shared/healthcheck?url=http://probe.test/&timeout=3000",
+            None,
+        )
+        .await;
+    assert_eq!(delay.status, 200, "{}", delay.body);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_patch_with_a_value_the_core_cannot_take_changes_nothing() {
+    let rig = Rig::new(false).await;
+    let patches = [
+        ("negative interval", json!({ "geoUpdateInterval": -1 })),
+        (
+            "unknown geo key",
+            json!({ "geoxUrl": { "nope": "http://127.0.0.1:1/" } }),
+        ),
+        (
+            "auth without a separator",
+            json!({ "authentication": ["a:b", "nope"] }),
+        ),
+    ];
+    for (what, patch) in patches {
+        let mut params: ConfigPatchParams = serde_json::from_value(patch).unwrap();
+        assert_ne!(params, ConfigPatchParams::default(), "{what}");
+        params.mode = Some(TunnelMode::Global);
+        assert!(rig.control.config_patch(params).await.is_err(), "{what}");
+        let configs = rig.call("GET", "/configs", None).await.json();
+        assert_eq!(configs["mode"], "rule", "{what}");
+    }
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_moves_the_global_listener_settings_only_when_forced() {
+    let (first, second) = (port_to_bind_later(), port_to_bind_later());
+    let profile = |head: String| PROFILE.replace("mixed-port: 0", &head);
+    let rig = Rig::with_profile(true, &profile(format!("mixed-port: {first}"))).await;
+    let next = with_controller(
+        &profile(format!(
+            "mixed-port: {second}\nallow-lan: true\nmode: global"
+        )),
+        rig.port,
+        rig.secret,
+    );
+
+    let body = Some(json!({ "payload": next }));
+    let reply = rig.call("PUT", "/configs", body.clone()).await;
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let configs = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(configs["mode"], "global");
+    assert_eq!(configs["mixed-port"], first);
+    assert_eq!(configs["allow-lan"], false);
+
+    let reply = rig.call("PUT", "/configs?force=true", body).await;
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let configs = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(configs["mixed-port"], second);
+    assert_eq!(configs["allow-lan"], true);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_request_stays_with_the_provider_it_found_across_a_reload() {
+    let body = Arc::new(Mutex::new(
+        "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1}\n".to_string(),
+    ));
+    let server = subscription(body.clone()).await;
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+proxy-providers:
+  sub: {{type: http, url: 'http://{server}/p', path: providers/p.yaml, interval: 0}}
+proxy-groups:
+  - {{name: G, type: select, use: [sub]}}
+rules:
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+    for _ in 0..200 {
+        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        if provider_nodes(&groups) == ["one"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let found = rig.control.listed_proxy_provider("sub").unwrap();
+    std::fs::write(
+        rig._dir.path().join("config.yaml"),
+        "mixed-port: 0
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - {name: other, type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: G, type: select, use: [sub]}
+rules:
+  - MATCH,DIRECT
+",
+    )
+    .unwrap();
+    rig.control
+        .config_apply(whole(rig._dir.path()))
+        .await
+        .unwrap();
+
+    assert!(rig.control.listed_proxy_provider("sub").is_none());
+    assert_eq!(found.info().vehicle_type, "HTTP");
+    let names: Vec<_> = found
+        .members()
+        .into_iter()
+        .map(|(node, _)| node.name)
+        .collect();
+    assert_eq!(names, ["one"]);
+    assert!(found.member("other").is_none());
+    assert!(found.target("other").is_none());
+    *lock(&body) =
+        "proxies:\n  - {name: two, type: socks5, server: 127.0.0.1, port: 1}\n".to_string();
+    let updated = found.update().await;
+    let names: Vec<_> = found
+        .members()
+        .into_iter()
+        .map(|(node, _)| node.name)
+        .collect();
+    assert_eq!(names, ["two"], "{updated:?}");
+    let inline = rig.control.provider_members("sub");
+    assert_eq!(inline.len(), 1, "{updated:?}");
+    assert_eq!(inline[0].0.name, "other");
+    rig.control.shutdown().await;
+}
+
+async fn refused(port: u16) -> bool {
+    TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .is_err()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_on_its_own_opens_no_controller_on_its_first_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        host: concord_engine::HostProfile::native(),
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let options = ControlOptions {
+        profile_controller: true,
+        ..ControlOptions::default()
+    };
+    let control = Control::new(engine, bus, options);
+    let home = dir.path().to_str().unwrap().to_string();
+    let init = CoreInitParams {
+        home,
+        sdk_int: None,
+    };
+    control.core_init(init).await.unwrap();
+    let stop = CancellationToken::new();
+    let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
+    let port = port_to_bind_later();
+    let listening = format!("{PROFILE}external-controller: 0.0.0.0:{port}\n");
+    std::fs::write(dir.path().join("config.yaml"), &listening).unwrap();
+    let path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+    let setup = ApplySetup::default();
+    let source = ApplySource::Whole {
+        path,
+        sha256: None,
+        setup,
+    };
+    control
+        .config_apply(ConfigApplyParams { source })
+        .await
+        .unwrap();
+    assert_eq!(control.external_controller().borrow().address, "");
+    assert!(refused(port).await);
+    stop.cancel();
+    served.await.unwrap();
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_on_its_own_keeps_its_controller_through_an_apply() {
+    let rig = Rig::new(true).await;
+    let elsewhere = port_to_bind_later();
+    let profile = format!("{PROFILE}external-controller: 127.0.0.1:{elsewhere}\n");
+    std::fs::write(rig._dir.path().join("config.yaml"), profile).unwrap();
+    rig.control
+        .config_apply(whole(rig._dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(rig.call("GET", "/", None).await.status, 200);
+    assert!(refused(elsewhere).await);
+    rig.control.shutdown().await;
 }

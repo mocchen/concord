@@ -1,30 +1,48 @@
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::watch;
 
 use concord_common::sync::lock;
-use concord_common::{CoreEvent, EventSink, RouteStamp, RouteView};
+use concord_common::{EventSink, RouteStamp, RouteView};
 
-#[derive(Default)]
-struct State {
-    view: RouteView,
-    watched: bool,
+use crate::engine::Lifecycle;
+
+#[derive(Clone, Default)]
+pub struct RouteWatch(Arc<AtomicBool>);
+
+impl RouteWatch {
+    pub fn set(&self, watched: bool) {
+        self.0.store(watched, Ordering::SeqCst);
+    }
 }
 
-/// The route model: Reset voids every earlier probe answer, Moved says a pick may
-/// have changed. Counters always advance; events go out only while watched, under
-/// the lock, because Dart overwrites its state blindly and so same-class events
-/// must stay in order.
 pub struct RouteCounters {
-    state: Mutex<State>,
+    state: Mutex<RouteView>,
+    life: Arc<Lifecycle>,
+    watched: RouteWatch,
     sink: Arc<dyn EventSink>,
+    rule_sets: watch::Sender<()>,
 }
 
 impl RouteCounters {
-    pub fn new(sink: Arc<dyn EventSink>) -> Self {
+    pub(crate) fn new(sink: Arc<dyn EventSink>, life: Arc<Lifecycle>) -> Self {
         RouteCounters {
-            state: Mutex::new(State::default()),
+            state: Mutex::default(),
+            life,
+            watched: RouteWatch::default(),
             sink,
+            rule_sets: watch::Sender::new(()),
         }
+    }
+
+    /// A rule provider holds new content, or the providers themselves were replaced.
+    pub(crate) fn rule_sets_changed(&self) {
+        self.rule_sets.send_replace(());
+    }
+
+    pub(crate) fn rule_sets(&self) -> watch::Receiver<()> {
+        self.rule_sets.subscribe()
     }
 
     pub fn stamp(&self) -> RouteStamp {
@@ -32,33 +50,42 @@ impl RouteCounters {
     }
 
     pub fn view(&self) -> RouteView {
-        lock(&self.state).view
+        *lock(&self.state)
     }
 
-    pub fn reset(&self, running: bool) {
-        self.advance(Some(running));
+    pub fn reset(&self) {
+        self.advance(true);
     }
 
     pub fn moved(&self) {
-        self.advance(None);
+        self.advance(false);
     }
 
-    fn advance(&self, reset: Option<bool>) {
-        let mut state = lock(&self.state);
-        if let Some(running) = reset {
-            state.view.stamp.epoch += 1;
-            state.view.running = running;
+    /// Reads the core under this lock, so a later version never carries an older reading.
+    fn advance(&self, reset: bool) {
+        let mut view = lock(&self.state);
+        if reset {
+            view.stamp.epoch += 1;
+            view.running = self.life.is_running();
         }
-        state.view.stamp.version += 1;
-        if state.watched {
-            self.sink.publish(CoreEvent::RouteChanged(state.view));
+        view.stamp.version += 1;
+        if self.watched.0.load(Ordering::SeqCst) {
+            let notify = self.sink.enqueue_route(*view);
+            drop(view);
+            if let Some(notify) = notify {
+                notify();
+            }
         }
+    }
+
+    pub(crate) fn watch_handle(&self) -> RouteWatch {
+        self.watched.clone()
     }
 
     pub fn watch(&self, watched: bool) -> RouteView {
-        let mut state = lock(&self.state);
-        state.watched = watched;
-        state.view
+        let view = lock(&self.state);
+        self.watched.set(watched);
+        *view
     }
 }
 
@@ -69,10 +96,16 @@ impl concord_group::RouteMoved for RouteCounters {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex as StdMutex;
 
+    use concord_common::CoreEvent;
+
     use super::*;
+
+    pub(crate) fn is_numbering(route: &RouteCounters) -> bool {
+        route.state.try_lock().is_err()
+    }
 
     #[derive(Default)]
     struct Collect(StdMutex<Vec<RouteView>>);
@@ -92,7 +125,7 @@ mod tests {
     #[test]
     fn counters_always_advance_and_events_only_flow_while_watched() {
         let sink = Arc::new(Collect::default());
-        let route = RouteCounters::new(sink.clone());
+        let route = RouteCounters::new(sink.clone(), Default::default());
         route.moved();
         assert_eq!(
             route.stamp(),
@@ -110,7 +143,7 @@ mod tests {
                 version: 1
             }
         );
-        route.reset(false);
+        route.reset();
         assert_eq!(
             lock(&sink.0).as_slice(),
             [RouteView {
@@ -137,7 +170,7 @@ mod tests {
     #[test]
     fn concurrent_advances_are_published_in_stamp_order() {
         let sink = Arc::new(Collect::default());
-        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
         route.watch(true);
 
         let workers: Vec<_> = (0..8)
@@ -146,7 +179,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for step in 0..100 {
                         if (worker + step) % 10 == 0 {
-                            route.reset(true);
+                            route.reset();
                         } else {
                             route.moved();
                         }
@@ -170,12 +203,16 @@ mod tests {
     #[test]
     fn the_listeners_state_travels_with_the_epoch() {
         let sink = Arc::new(Collect::default());
-        let route = RouteCounters::new(sink.clone());
+        let life = Arc::<Lifecycle>::default();
+        let route = RouteCounters::new(sink.clone(), life.clone());
         route.watch(true);
 
-        route.reset(true);
+        life.initialized(Arc::new(concord_platform::HomeDir::new(".")), 0);
+        life.set_running(true);
+        route.reset();
+        life.set_running(false);
         route.moved();
-        route.reset(false);
+        route.reset();
 
         let running: Vec<_> = lock(&sink.0)
             .iter()

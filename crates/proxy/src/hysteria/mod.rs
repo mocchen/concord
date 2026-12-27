@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
+use concord_common::session_slot::SessionSlot;
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
 use concord_config::proxy::{HysteriaOpts, ProxyDef};
 use concord_quic::{
     Brutal, CONN_WINDOW, Hop, MAX_IDLE, ObfsSpec, QuicConn, QuicStream, STREAM_WINDOW, SharedConn,
@@ -29,7 +28,6 @@ use self::wire::{client_hello, client_request, read_server_hello, read_server_re
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
-use crate::session_slot::SessionSlot;
 use crate::util::{parse_bps, parse_ports};
 
 const QUIC_STREAM_WINDOW: u64 = 6 * 1024 * 1024;
@@ -150,6 +148,10 @@ impl Outbound for Hysteria {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let (_conn, mut stream) = self
             .request(cx, false, &dst.host_string(), dst.port())
@@ -197,7 +199,7 @@ impl Outbound for Hysteria {
     }
 }
 
-fn transport(opts: &HysteriaOpts) -> Transport {
+fn transport(opts: &HysteriaOpts, limit: Option<concord_common::QuicWindowLimit>) -> Transport {
     let (stream_window, conn_window) = if opts.recv_window == 0 {
         (STREAM_WINDOW, CONN_WINDOW)
     } else if opts.recv_window_conn == 0 {
@@ -218,6 +220,7 @@ fn transport(opts: &HysteriaOpts) -> Transport {
         streams: None,
         mtu_discovery: !opts.disable_mtu_discovery,
         congestion: None,
+        limit,
     }
 }
 
@@ -316,8 +319,8 @@ pub(crate) fn build(
         server_name: Some(server_name),
         crypto: tls,
         transport: LinkTransport::Switchable {
-            transport: transport(opts),
-            initial: Arc::new(concord_quic::cubic()),
+            transport: transport(opts, ctx.quic_windows),
+            initial: Arc::new(concord_quic::cubic(concord_quic::INITIAL_PACKET_SIZE)),
         },
         obfs,
         hop,
@@ -326,7 +329,7 @@ pub(crate) fn build(
     Ok(Arc::new(Hysteria {
         info: link
             .egress
-            .info(OutboundKind::Hysteria, &opts.server, opts.port, true),
+            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
         link,
         auth,
         up,

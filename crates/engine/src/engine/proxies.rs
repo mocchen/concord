@@ -4,19 +4,40 @@ use std::time::Duration;
 
 use concord_common::{Change, Origin};
 use concord_group::{
-    DelayTarget, DelayTest, NodeStateView, NodeView, ProxyViews, SelectError, SelectionStore,
-    StatusRanges, TestUrl,
+    DelayTarget, DelayTest, NodeStateView, NodeView, ProxyView, ProxyViews, SelectError,
+    SelectionStore, StatusRanges, TestUrl,
 };
 use serde_json::Value;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::config::Picked;
+use super::events::Changes;
 use super::{Engine, NOT_INITIALIZED, selected_file};
 use crate::error::Failure;
 use crate::ops;
 use crate::views::Selected;
 
 const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why a pick did not take effect.
+#[derive(Debug)]
+pub enum SelectFailure {
+    Refused(SelectError),
+    /// It could not be saved with the config in force, so it is not in force either.
+    Unsaved(Failure),
+}
+
+impl From<SelectError> for SelectFailure {
+    fn from(err: SelectError) -> Self {
+        SelectFailure::Refused(err)
+    }
+}
+
+impl From<Failure> for SelectFailure {
+    fn from(failure: Failure) -> Self {
+        SelectFailure::Unsaved(failure)
+    }
+}
 
 impl Engine {
     pub fn selections(&self) -> BTreeMap<String, String> {
@@ -37,35 +58,38 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    pub async fn select(&self, group: &str, proxy: &str) -> Result<Selected, SelectError> {
+    pub async fn select(
+        self: &Arc<Self>,
+        group: &str,
+        proxy: &str,
+    ) -> Result<Selected, SelectFailure> {
         self.select_as(Origin::Host, group, proxy).await
     }
 
+    /// Under a host, the pick is saved with the config it was made on before it is in force,
+    /// whichever caller made it; a core that owns its profile keeps it in its selection file.
     pub async fn select_as(
-        &self,
+        self: &Arc<Self>,
         origin: Origin,
         group: &str,
         proxy: &str,
-    ) -> Result<Selected, SelectError> {
-        let mut seq = self.intent.lock().await;
-        let outbounds = self.outbounds().ok_or(SelectError::NoGroup)?;
-        let before = outbounds.selection(group);
-        let staged = outbounds.stage_selection(group, proxy)?;
-        let after = outbounds.selection(group);
-        if after != before {
-            let group = group.to_string();
-            self.publish_change(
-                &mut seq,
-                origin,
-                Change::Selected {
-                    group,
-                    proxy: after,
-                },
-            );
-        }
-        let file = self.selected_file.record(group, proxy);
-        let made = *seq;
-        drop(seq);
+    ) -> Result<Selected, SelectFailure> {
+        let engine = Arc::clone(self);
+        let (group, proxy) = (group.to_owned(), proxy.to_owned());
+        // Saved and put in force by a task that outlives its caller, so no pick is saved
+        // without being in force.
+        let picked = self
+            .hand_over(async move {
+                let tunnel = &engine.env.tunnel;
+                Ok(engine.config.pick(tunnel, origin, &group, &proxy).await)
+            })
+            .await??;
+        let Picked {
+            outbounds,
+            staged,
+            file,
+            made,
+        } = picked;
         tokio::join!(
             outbounds.probe_selection(&staged),
             selected_file::flush(file)
@@ -81,6 +105,14 @@ impl Engine {
         {
             return Ok(definition.ok().map(Value::Object));
         }
+        if !self.config.is_standalone() {
+            let Some(target) = self.config.target.lock().await.clone() else {
+                return Ok(None);
+            };
+            return ops::on_parse_stack(move || target.proxy_named(&name))
+                .await?
+                .map(|mapping| mapping.map(Value::Object));
+        }
         let path = home.join("config.yaml");
         ops::on_parse_stack(move || ops::configured_proxy(&home, &path, &name))
             .await?
@@ -93,12 +125,14 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    pub fn provider_member(&self, provider: &str, name: &str) -> Option<(NodeView, NodeStateView)> {
-        self.outbounds()?.provider_member(provider, name)
+    pub fn profile_members(&self) -> Vec<(ProxyView, NodeStateView)> {
+        self.outbounds()
+            .map(|outbounds| outbounds.profile_members())
+            .unwrap_or_default()
     }
 
-    pub fn provider_target(&self, provider: &str, name: &str) -> Option<DelayTarget> {
-        self.outbounds()?.provider_target(provider, name)
+    pub fn profile_target(&self, name: &str) -> Option<DelayTarget> {
+        self.outbounds()?.profile_target(name)
     }
 
     pub fn group_targets(&self, group: &str) -> Vec<(String, DelayTarget)> {
@@ -108,8 +142,8 @@ impl Engine {
     }
 
     pub fn prepare_delay(&self, url: &str, expected: StatusRanges, timeout_ms: u64) -> DelayTest {
-        let url = TestUrl::new(url)
-            .unwrap_or_else(|| self.shared.options.current.load().default_test_url());
+        let url =
+            TestUrl::new(url).unwrap_or_else(|| self.env.options.current.load().default_test_url());
         let timeout = match timeout_ms {
             0 => DEFAULT_DELAY_TIMEOUT,
             millis => Duration::from_millis(millis),
@@ -125,29 +159,28 @@ pub(super) async fn report_selection_changes(
     selections: Arc<SelectionStore>,
     outbounds: Arc<concord_group::Outbounds>,
     tunnel: concord_tunnel::Tunnel,
-    intent: Arc<Mutex<u64>>,
-    ordered_events: super::events::OrderedEvents,
+    changes: Changes,
     stop: CancellationToken,
 ) {
     loop {
-        let changes = tokio::select! {
+        let picks = tokio::select! {
             () = stop.cancelled() => return,
-            changes = selections.take_changes() => changes,
+            picks = selections.take_changes() => picks,
         };
-        let mut seq = intent.lock().await;
+        let mut numbering = changes.lock().await;
         if !tunnel
             .runtime()
             .is_some_and(|installed| Arc::ptr_eq(&installed.outbounds, &outbounds))
         {
             return;
         }
-        for (group, pick) in changes {
+        for (group, pick) in picks {
             if selections.get(&group) == pick {
                 let change = Change::Selected {
                     group: group.to_string(),
                     proxy: pick.as_deref().unwrap_or_default().to_owned(),
                 };
-                ordered_events.enqueue_state(&mut seq, Origin::Core, change);
+                numbering.publish(Origin::Core, change);
             }
         }
     }

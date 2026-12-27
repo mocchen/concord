@@ -1,12 +1,6 @@
 use std::net::IpAddr;
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "android",
-    windows,
-    test
-))]
+#[cfg(any(target_os = "macos", linux_host, target_os = "android", windows, test))]
 pub struct Candidate {
     pub name: String,
     pub metric: u32,
@@ -15,13 +9,7 @@ pub struct Candidate {
 
 /// Unscoped routes win over per-interface scoped fallbacks, then the lowest metric,
 /// then table order. Excluded names (the TUN device) and loopback never qualify.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "android",
-    windows,
-    test
-))]
+#[cfg(any(target_os = "macos", linux_host, target_os = "android", windows, test))]
 pub fn pick<'a>(candidates: &'a [Candidate], excluded: &[String]) -> Option<&'a Candidate> {
     candidates
         .iter()
@@ -30,6 +18,16 @@ pub fn pick<'a>(candidates: &'a [Candidate], excluded: &[String]) -> Option<&'a 
                 && !matches!(candidate.name.as_str(), "lo" | "lo0")
         })
         .min_by_key(|candidate| (candidate.scoped, candidate.metric))
+}
+
+/// An IPv4 socket cannot leave by an interface that has only IPv6.
+#[cfg(any(windows, test))]
+pub fn pick_v4_first<'a>(
+    v4: &'a [Candidate],
+    v6: &'a [Candidate],
+    excluded: &[String],
+) -> Option<&'a Candidate> {
+    pick(v4, excluded).or_else(|| pick(v6, excluded))
 }
 
 pub struct Subnet {
@@ -145,5 +143,25 @@ mod tests {
             candidate("eth0", 100, false),
         ];
         assert_eq!(pick(&all, &[]).map(|c| c.name.as_str()), Some("eth0"));
+    }
+
+    #[test]
+    fn an_interface_with_only_ipv6_is_the_default_only_without_an_ipv4_one() {
+        let v4 = [candidate("Ethernet", 50, false)];
+        let v6 = [candidate("Tunnel", 5, false)];
+        let name = |found: Option<&Candidate>| found.map(|c| c.name.clone());
+        assert_eq!(
+            name(pick_v4_first(&v4, &v6, &[])).as_deref(),
+            Some("Ethernet")
+        );
+        assert_eq!(
+            name(pick_v4_first(&[], &v6, &[])).as_deref(),
+            Some("Tunnel")
+        );
+        let excluded = ["Ethernet".to_owned()];
+        assert_eq!(
+            name(pick_v4_first(&v4, &v6, &excluded)).as_deref(),
+            Some("Tunnel")
+        );
     }
 }

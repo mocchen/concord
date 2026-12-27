@@ -9,6 +9,14 @@ pub(super) const A: usize = 0;
 pub(super) const B: usize = 1;
 pub(super) const C: usize = 2;
 
+fn take_site_name_lookups() -> usize {
+    owner::SITE_NAME_LOOKUPS.with(|lookups| lookups.replace(0))
+}
+
+fn take_summaries() -> usize {
+    select::SUMMARIES.with(|count| count.replace(0))
+}
+
 pub(super) fn base() -> Stamp {
     Stamp::now()
 }
@@ -448,7 +456,7 @@ fn reset_network_clears_everything_and_asks_for_a_full_round() {
     pick(&state, t0, Some("x"), &cands);
     eject(&state, t0, "a");
     timeout(&state, t0, "b", false);
-    let actions = state.reset_network(t0);
+    let actions = state.reset_network();
     assert!(actions.probe_all);
     assert_eq!(state.book_sites(), 0);
     assert!(left(&state, "a", t0).is_zero());
@@ -553,7 +561,7 @@ fn warm_smart_selection_and_feedback() {
         let mut admitted = Stamp::now();
         admitted.mono -= dial;
         admitted.wall -= dial;
-        state.reset_network(admitted);
+        state.reset_network();
         for site in &sites[..SITE_LIMIT] {
             state.pick(admitted, Some(site), &view, None, true);
         }
@@ -568,6 +576,7 @@ fn warm_smart_selection_and_feedback() {
                 download: 1,
                 remote_first: None,
                 cancelled: false,
+                remote_failed: None,
             }));
         });
         assert_eq!(state.book_sites(), SITE_LIMIT);
@@ -578,7 +587,8 @@ fn warm_smart_selection_and_feedback() {
 fn latency_evidence_has_fixed_site_and_member_budgets() {
     let site = size_of::<Option<latency::SiteLatency>>();
     let node = size_of::<Option<Box<latency::SlowDials>>>() + size_of::<latency::SlowDials>();
-    let scores = size_of::<owner::Probe>().saturating_sub(size_of::<Option<f64>>());
+    let scores = size_of::<owner::Probe>().saturating_sub(2 * size_of::<f64>());
+    assert!(size_of::<latency::Tails>() <= 32);
     println!("site={site}, node={node}, scores={scores}");
     assert!(site <= 128);
     assert!(node + scores <= 128);
@@ -607,7 +617,7 @@ async fn a_network_change_drops_both_kinds_of_learning_even_with_the_same_nodes(
     tokio::time::advance(Duration::from_millis(600)).await;
     assert!(dial(&second));
     assert_eq!(pick("new.org"), B);
-    state.reset_network(Stamp::now());
+    state.reset_network();
     assert_eq!(pick("new.org"), A);
     assert_eq!(pick(&x), A);
     tokio::time::advance(Duration::from_millis(10)).await;
@@ -664,9 +674,9 @@ fn three_times_a_submillisecond_precision_reference_is_not_a_slowdown() {
 fn a_site_keeps_the_first_match_even_when_a_namesake_is_the_default() {
     let unique = cands(&names(&["a", "b"]), &[20, 40]);
     let view = unique.view();
-    owner::take_site_name_lookups();
+    take_site_name_lookups();
     assert_eq!(view.site_index(view.name(B).unwrap(), Some(A)), Some(B));
-    assert_eq!(owner::take_site_name_lookups(), 1);
+    assert_eq!(take_site_name_lookups(), 1);
 
     let members = cands(&names(&["a", "b", "a"]), &[20, 40, 10]);
     let view = members.view();
@@ -688,9 +698,9 @@ fn warm_picks_reuse_one_summary_until_the_score_inputs_change() {
     let now = base();
     let x: Arc<str> = Arc::from("x.org");
     let pick = |site: &str, at, touch| state.pick(at, Some(site), &view, None, touch).0;
-    select::take_summaries();
+    take_summaries();
     assert_eq!(pick(&x, now, true), A);
-    assert_eq!(select::take_summaries(), 1);
+    assert_eq!(take_summaries(), 1);
     assert!(
         !state
             .flow(node.clone(), x.clone(), false)
@@ -698,17 +708,17 @@ fn warm_picks_reuse_one_summary_until_the_score_inputs_change() {
     );
     take_row_allocs();
     take_align_scans();
-    owner::take_site_name_lookups();
+    take_site_name_lookups();
     for i in 1..=SITE_LIMIT {
         let now = at(now, 1);
         assert_eq!(pick(&x, now, false), A);
         assert_eq!(pick(&x, now, true), A);
         assert_eq!(pick(&format!("s{i}.org"), now, true), A);
     }
-    assert_eq!(select::take_summaries(), 0);
+    assert_eq!(take_summaries(), 0);
     assert_eq!(take_row_allocs(), 0);
     assert_eq!(take_align_scans(), 0);
-    assert_eq!(owner::take_site_name_lookups(), 0);
+    assert_eq!(take_site_name_lookups(), 0);
     assert_eq!(state.book_sites(), SITE_LIMIT);
     let y: Arc<str> = Arc::from("y.org");
     assert_eq!(pick(&y, at(now, 2), true), A);
@@ -718,13 +728,13 @@ fn warm_picks_reuse_one_summary_until_the_score_inputs_change() {
             .dial_succeeded(at(now, 3), elapsed)
     );
     assert_eq!(pick("fresh.org", at(now, 3), true), B);
-    assert_eq!(select::take_summaries(), 1);
+    assert_eq!(take_summaries(), 1);
     assert_eq!(pick("later.org", at(now, 303), true), A);
     assert_eq!(pick("again.org", at(now, 304), true), A);
-    assert_eq!(select::take_summaries(), 1);
+    assert_eq!(take_summaries(), 1);
     timeout(&state, at(now, 305), node, true);
     assert_eq!(pick("last.org", at(now, 306), true), B);
-    assert_eq!(select::take_summaries(), 1);
+    assert_eq!(take_summaries(), 1);
 }
 
 #[test]

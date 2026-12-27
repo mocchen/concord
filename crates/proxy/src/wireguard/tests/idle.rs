@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use super::super::transport::{Carrier, WireFactory};
 use super::*;
+use crate::stack::net::StackTunnel as _;
 use crate::testing::{Tracked, capture_errors, test_tasks};
 
 struct MemoryWire {
@@ -18,9 +19,10 @@ struct MemoryWire {
 }
 
 impl PacketSession for MemoryWire {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         packet: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -83,12 +85,13 @@ async fn memory_pair(
         outgoing: to_server,
         peer: server_address,
     });
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
             mtu: 1408,
             gso: false,
         },
+        None,
         &test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
@@ -103,6 +106,7 @@ async fn memory_pair(
             Default::default(),
             None,
             Default::default(),
+            1408,
         ))
         .with_ip_pair(wired.send, wired.recv)
         .with_private_key(server_secret)
@@ -127,7 +131,7 @@ async fn memory_pair(
 async fn retire_without_traffic(outbound: &WireGuard) {
     let old = outbound.shared.current().expect("the echo built a tunnel");
     assert_eq!(
-        old.stack.active(),
+        old.net().stack.active(),
         0,
         "the echo must have released its flow"
     );

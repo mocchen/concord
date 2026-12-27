@@ -385,7 +385,12 @@ impl Stream for tokio::net::TcpStream {
 
 impl Stream for tokio::io::DuplexStream {}
 
-impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for tokio::io::BufStream<T> {}
+#[cfg(feature = "testing")]
+mod testing {
+    use tokio::io::{AsyncRead, AsyncWrite, BufStream};
+
+    impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> super::Stream for BufStream<T> {}
+}
 
 impl<S: Stream + ?Sized> Stream for Box<S> {
     stream_policy!(box; forward: all);
@@ -437,10 +442,6 @@ impl<S> PeekedStream<S> {
             },
             inner,
         }
-    }
-
-    pub fn inner_mut(&mut self) -> &mut S {
-        &mut self.inner
     }
 
     pub fn buffered(&self) -> &[u8] {

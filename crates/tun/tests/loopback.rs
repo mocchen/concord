@@ -9,10 +9,8 @@ use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::{Address, Network};
 use concord_netstack::icmp::{PACKET_TOO_BIG_MAX, build_packet_too_big};
-use concord_tun::testing::{FakeNet, fake_device, fake_queues};
-use concord_tun::{
-    Device, DnsConfig, DnsHijack, DnsMatcher, IpStack, NetStack, StackOptions, StackStats,
-};
+use concord_tun::testing::{FakeNet, fake_device, fake_queues, run_stack};
+use concord_tun::{Device, DnsConfig, DnsHijack, DnsMatcher, StackOptions, StackStats};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpProtocol};
 use support::{Seg, TcpPeer, TcpRx, UdpRx, channel_sink, parse_udp, split_ip, udp_packet, wrap_ip};
@@ -57,8 +55,7 @@ fn start_with(mut options: StackOptions, device: impl Device, net: FakeNet) -> H
     let stop = CancellationToken::new();
     options.mtu = 1500;
     let stats = Arc::clone(&options.stats);
-    let stack = NetStack::new(options);
-    let task = tokio::spawn(stack.run(device, sink, stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink, stop.clone()));
     Harness {
         net,
         tcp,
@@ -353,7 +350,7 @@ async fn segments_on_a_queue_that_does_not_own_the_connection_reach_it() {
         ))
     };
     let stats = Arc::clone(&options.stats);
-    let task = tokio::spawn(NetStack::new(options).run(device, sink, stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink, stop.clone()));
     let (owner, other) = (&nets[0], &nets[1]);
 
     let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:80");
@@ -481,7 +478,10 @@ async fn a_closed_flow_leaves_the_table_after_time_wait() {
 #[tokio::test]
 async fn syns_past_the_flow_limit_are_refused() {
     let h = start(StackOptions {
-        max_tcp_flows: 1,
+        limits: concord_tun::StackLimits {
+            tcp_flows: std::num::NonZeroUsize::new(1),
+            ..Default::default()
+        },
         ..StackOptions::new(concord_common::Tasks::current(
             Default::default(),
             Default::default(),
@@ -508,7 +508,10 @@ async fn syns_past_the_flow_limit_are_refused() {
 #[tokio::test]
 async fn a_full_table_evicts_time_wait_before_syn_received() {
     let mut h = start(StackOptions {
-        max_tcp_flows: 2,
+        limits: concord_tun::StackLimits {
+            tcp_flows: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        },
         ..StackOptions::new(concord_common::Tasks::current(
             Default::default(),
             Default::default(),

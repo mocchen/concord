@@ -4,8 +4,8 @@
 
 - `xtask/src/layers.rs` is the source of truth for which workspace crate may depend on which, exactly (an unused
   entry fails too), and for each crate's release `opt-level`. A new crate gets an entry; a new edge is a design
-  decision, not a fix for a compile error. `concord-config` and `concord-rules` must not reach tokio, and nothing
-  depends on a binary.
+  decision, not a fix for a compile error. `concord-config`, `concord-compose` and `concord-rules` must not reach
+  tokio, and nothing depends on a binary.
 - Cycles are broken by traits in `concord-common` (or the lower crate) that the engine injects: `FlowHandler` hands
   inbound flows to the tunnel, `SocketFactory`, `HostResolver` and `NodeDialer` reach sockets, DNS and named nodes
   from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `download::Fetcher` lets providers download through
@@ -15,41 +15,29 @@
   and `concord-tun`; traffic metering in the tunnel's connection table; config parsing in `concord-config`, which
   produces typed definitions and no runtime objects; lifecycle and apply in `concord-engine`; wire types in
   `concord-proto`. Do not add a second source of truth elsewhere.
-- `clippy.toml` forbids `TcpStream::connect`, `UdpSocket::bind`, `lookup_host` and `to_socket_addrs`: every outbound
-  socket goes through `Sockets`, or Android skips `protect` and `getaddrinfo` loops back into the VPN. It also
-  forbids `Mutex::lock`, `RwLock::read` and `RwLock::write`: `concord_common::sync` takes the guard back from a lock
-  a panicking holder poisoned, which `panic = "unwind"` makes a live case.
-- A `Stream` impl over another stream declares every capability once with `concord_common::stream_policy!`:
-  `forward` hands it unchanged to the inner stream, `own` names the methods the impl writes, and `default` keeps the
-  trait default, which copies through the type's own `AsyncRead`/`AsyncWrite` and exposes nothing beneath it. A
-  wrapper that frames or meters must not forward `tcp` or `direct`, which let the relay bypass it.
-  A missing forward compiles and silently takes the slower path, so xtask's `stream_policy` test rejects a wrapper
-  without a policy, a capability left out or named twice, and a hand-written plain forward. A new `Stream` method
-  gets a forwarding arm in the macro and a decision in every policy.
+- `clippy.toml`'s `disallowed-methods` sends every outbound socket and lookup through `Sockets` and every std lock
+  through `concord_common::sync`, each with its reason.
+- A `Stream` impl over another stream declares every capability with `concord_common::stream_policy!`, which xtask's
+  `stream_policy` test enforces. A wrapper that frames or meters must not forward `tcp` or `direct`, which let the
+  relay bypass it. A new `Stream` method gets a forwarding arm in the macro and a decision in every policy.
 - A data-path crate is built at `opt-level = 3` in the release profile and declared `Speed` in the layer table; the
   rest inherit `z` or use `s`. Moving a third-party crate to 3 needs a measurement that shows it.
-- `unsafe` is denied in the workspace and allowed only in `concord-platform`, `concord-tun`, `concord-ffi`,
-  `concord-tsnet`, the binaries and `tools/`, and in test files. Clippy's `undocumented_unsafe_blocks` holds every block
-  to a `// SAFETY:` comment above it; the bench harness alone states its argument in the `allow(unsafe_code)` reason
-  instead. xtask's `unsafe_policy` test rejects an `allow` or `expect` of `unsafe_code` anywhere else. A file that must
-  call FFI outside those crates is listed here with its reason and in that test's `EXEMPT`. One is today:
-  `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS bytecode once and runs that bytecode in each run's
-  fresh context, through `JS_Eval`, `JS_WriteObject`, `JS_ReadObject` and `JS_EvalFunction`, which rquickjs 0.14 offers
-  only as raw calls; it reads only bytecode the same process compiled. The same file copies a script's `Uint8Array`
-  out, which rquickjs offers only as an `unsafe` borrow, and lends a script string's bytes, which rquickjs offers only
-  as a `str` it does not check. (The record-layer reads `concord-tls` needed are safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true` in every member's `Cargo.toml`,
-  since a member that sets its own lints could allow `unsafe_code` there.
-- `#[allow]` always carries a `reason`.
+- `unsafe` is denied in the workspace; xtask's `unsafe_policy` test holds `allow(unsafe_code)` to the crates in its
+  `ALLOWED` and test files and every member to `[lints] workspace = true`, and clippy's `undocumented_unsafe_blocks`
+  holds each block to a `// SAFETY:` comment. A file outside those crates that must call FFI is listed here with its
+  reason and in the test's `EXEMPT`. One is today: `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS
+  bytecode once and runs it in each run's fresh context, and copies a script's `Uint8Array`, which rquickjs 0.15
+  offers only as raw or `unsafe` calls; it reads only bytecode the same process compiled.
+  `concord-tls` reads records through safe methods in `vendor/boring`.
+- `#[allow]` always carries a `reason` (clippy's `allow_attributes_without_reason`).
 - An error a caller branches on, or that reaches the host as a code, is a typed enum (`thiserror`) that keeps its
   cause as the source. An error that only joins a list of diagnostics shown to a person (a config line that does not
   parse, a script's message) may stay a `String`.
-- Non-test files under `crates/`, `bins/` and `tools/` stay within 800 lines and functions within 120. xtask's `ratchets` test holds `xtask/ratchets.txt`
-  to the code exactly, so every change in a listed size updates its line in the same commit. Nothing new joins the
-  list. A listed file or function may grow when a change needs it, with `raised from <old>: <reason>` on its line
-  saying why and when it comes back down (`raised from 809: GSO coalesced write, split in B1`); the reviewer weighs
-  the reason, and a raise without one fails. A reason that names its condition (`back down when X`) is a promise:
-  the change that lands X brings the number back down in the same commit, and its review checks the line. A
-  per-crate `Result<_, String>` count only goes down.
+- xtask's `ratchets` test holds non-test files under `crates/`, `bins/` and `tools/` to 800 lines and functions to 120,
+  and counts `Result<_, String>` and code only a test build compiles (`cfg(test)` fields, methods or statements in a
+  non-test file; a helper that needs private state lives in a test module beside it). Counts in `xtask/ratchets.txt`
+  only go down and nothing new joins it. A listed entry grows only when a change needs it, with
+  `raised from <old>: <reason>`; a reason that names its condition (`back down when X`) binds the change that lands X.
 - `panic = "unwind"`: a malformed packet may end one connection's task, never the process. Infrastructure tasks whose
   failure would leave a VPN that only looks alive are the exception.
 
@@ -69,6 +57,12 @@
   p999 are reported and explained in the review entry, not a veto on their own (`performance.md`).
 - A change that makes the implementation more idiomatic (fewer copies, faithful trait forwarding, plain tokio) is worth
   landing for a small gain, as long as it meets the landing gate in `performance.md`.
+
+## Invalid Configuration
+
+When a configured value cannot be honored, refuse it visibly, naming the entry and the name that failed, or use the
+default only when the user chose it. Never silently substitute, drop, or keep running something other than what the
+UI shows.
 
 ## Behaviour Against mihomo
 
@@ -97,10 +91,8 @@
   finds for itself (Android reports network changes through `network_update`), the reference is the path it takes
   when its own host supplies it (sing-box's platform interface), not its standalone path. `reference-choices.md`
   names the path for each area.
-- Every entry under "Deviations To Resolve", "Matching The References" and "Deliberate Differences" in
-  `reference-choices.md` states its kind and cites `file:line` or `file::symbol` in a pinned reference; a
-  language-neutral deliberate difference also names its run. xtask's `reference_choices` test holds that shape. It
-  checks form, not the design; the reviewer still opens a citation.
+- Entries in `reference-choices.md` and the files it links follow its Entry Shape, which xtask's `reference_choices`
+  test holds. It checks form, not the design; the reviewer still opens a citation.
 - A plan or review entry that says what a reference does cites `file:line` in the version `reference-choices.md`
   pins, from the reference that table names for the area, and says whether that path is the one the reference takes
   by default. A claim without a citation, or about a fallback or optional variant, does not justify a change; the
@@ -137,9 +129,9 @@
   not pick a constant.
 - A value that differs by platform or shape follows from a condition derived from the mechanism and written where
   the value is registered. If no condition can be derived, use one value.
-- xtask's `tunables` test holds every numeric or `Duration` `const` and `static` in non-test code to this: a row in
-  `reference-choices.md` "Tunables" with its value, basis and citation, or a line under "Wire And Format
-  Constants" there with its spec. B, C and O need a `file:line`. A row's value must equal the code's, so a changed
+- xtask's `tunables` test holds every numeric or `Duration` `const` and `static` in non-test code to this: a row for
+  its crate in `.agents/reference-choices/tunables/` with its value, basis and citation, or a line in
+  `.agents/reference-choices/wire.md` with its spec. B, C and O need a `file:line`. A row's value must equal the code's, so a changed
   value updates its row and basis in the same commit. `xtask/tunables.txt` lists the tunables still without a basis;
   it only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the
   same change), and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
@@ -147,7 +139,8 @@
 
 ## Vendored Crates
 
-`vendor/` holds crates.io releases with listed changes, wired through `[patch.crates-io]`. Every source change carries
+`vendor/` holds crates.io releases, and one git revision (`easytier-proto`), with listed changes, wired through
+`[patch]`. Every source change carries
 a `Concord:` comment, and a change to a vendored crate updates `vendor/PATCHES.md` in the same commit. An upgrade
 replays the list on the new release.
 
@@ -157,23 +150,20 @@ replays the list on the new release.
   around, a coupling to a value defined elsewhere, a reason the next reader would get wrong. Never restate the code,
   narrate the change, record what the code used to be, or annotate step by step; a block that seems to need a comment
   per line needs better names or smaller functions. No line-by-line `upstream: file.go` mappings.
-- Keep density low (standalone comment lines well under 5% of added lines). Delete commented-out code and stale notes
-  in files you touch. Lint directives, license headers and vendored upstream comments are exempt.
+- Keep standalone comment lines, doc comments included, well under 5% of the lines a change adds:
+  `cargo xtask check-comments <range>` fails a Rust file past 5% once it adds 20 lines. Delete commented-out code and
+  stale notes in files you touch. Lint directives, license headers and vendored upstream comments are exempt.
 - Docs in this repository hold rules and facts, not narratives: no session history, conversation dates or agent names.
   A measured number carries its platform, case and the commit or run it came from.
-- Nothing tracked and no commit message names the project's own coordination: its working directories and notes, run
-  or branch names, work-line codes. A test vector says which upstream, version and call produced it. The `public_tree`
-  test and `check-commits` hold both to the same list.
-- No tracked file carries a published third-party module, not even with its author header removed, no tracked file or
-  commit message names such a module's author or channel or links a module or script file beyond the official references
-  in `xtask/mitm-links.txt`, and MITM and module sources, tests and fixtures name only reserved hosts (`a.test`,
-  `example.com`) unless `xtask/mitm-hosts.txt` gives the reason; xtask's `mitm_fixtures` test and `check-commits` check
-  the names, links and hosts.
+- Nothing tracked and no commit message names the project's own coordination (working directories and notes, run or
+  branch names, work-line codes); a test vector says which upstream, version and call produced it. No tracked file
+  carries a published third-party module or names its author or channel, and MITM samples are written for the test on
+  reserved hosts. The `public_tree` and `mitm_fixtures` tests and `check-commits` hold these and name the allowlists.
 
 ## Commits
 
-- Conventional Commits with a scope (`fix(tun): …`, `refactor(proxy): …`, `docs(agents): …`), one concern per commit.
-- No `Co-authored-by` or any other trailer that credits or links a coding agent.
+- `cargo xtask check-commits <range>` holds each message to a Conventional Commits subject with a scope
+  (`docs(agents): …`) and no trailer that credits or links a coding agent. One concern per commit.
 - No machine-local identifiers in anything committed: home directories, user names, absolute checkout paths, host
   names, personal emails. Use a path relative to the repository, `$HOME` or a placeholder.
 - Never push. Pushing Concord, and FlClash's pointer to it, is the user's step.

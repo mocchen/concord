@@ -4,18 +4,28 @@
 use std::net::SocketAddr;
 
 use concord_config::listener::{ClientAuth, ListenerKind, TcpSecurity};
-use concord_config::{Cause, Level, LoadOptions, Platform, Profile, Warning, load_str};
+use concord_config::{
+    Capabilities, Cause, Level, LoadOptions, Platform, Profile, Warning, load_str,
+};
 
-use Platform::{Android, Linux, Macos, Windows};
+use Platform::{Android, Ios, Linux, Macos, Ohos, Windows};
 
-const EVERYWHERE: &[Platform] = &[Linux, Android, Macos, Windows];
+const EVERYWHERE: &[Platform] = &[Linux, Android, Macos, Windows, Ios, Ohos];
 const DESKTOP: &[Platform] = &[Linux, Macos, Windows];
 const LINUX: &[Platform] = &[Linux];
+const EXTENSIONS: &[Platform] = &[Ios, Ohos];
 const NOWHERE: &[Platform] = &[];
+
+fn on(platform: Platform) -> Capabilities {
+    Capabilities {
+        platform,
+        ..Capabilities::default()
+    }
+}
 
 fn loaded(text: &str, platform: Platform) -> Profile {
     let options = LoadOptions {
-        platform,
+        capabilities: on(platform),
         ..LoadOptions::default()
     };
     load_str(text, &options).unwrap()
@@ -43,27 +53,35 @@ fn assert_warns_on(text: &str, code: &str, path: &str, platforms: &[Platform]) {
     }
 }
 
+fn notices(text: &str) -> Vec<String> {
+    loaded(text, Linux)
+        .warnings()
+        .iter()
+        .map(|warning| warning.path().to_owned())
+        .collect()
+}
+
 fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
     match cause {
         Cause::ProxyQuarantined => (
-            "proxies:\n  - {name: ts, type: easytier}\n",
+            "proxies:\n  - {name: ts, type: zerotier}\n",
             "proxies.ts",
             EVERYWHERE,
         ),
         Cause::GroupMembersDropped => (
-            "proxies:\n  - {name: ts, type: easytier}\n\
+            "proxies:\n  - {name: ts, type: zerotier}\n\
              proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts]}\n",
             "proxy-groups.g",
             EVERYWHERE,
         ),
         Cause::GroupRefused => (
-            "proxies:\n  - {name: ts, type: easytier}\n\
+            "proxies:\n  - {name: ts, type: zerotier}\n\
              proxy-groups:\n  - {name: g, type: select, proxies: [ts]}\n",
             "proxy-groups.g",
             EVERYWHERE,
         ),
         Cause::GroupDefaultIgnored => (
-            "proxies:\n  - {name: ts, type: easytier}\n\
+            "proxies:\n  - {name: ts, type: zerotier}\n\
              proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts], default-selected: ts}\n",
             "proxy-groups.g",
             EVERYWHERE,
@@ -84,12 +102,12 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             EVERYWHERE,
         ),
         Cause::DnsUpstreamSkipped => (
-            "dns:\n  nameserver: ['et://node', 8.8.8.8]\n",
+            "dns:\n  nameserver: ['ts://node', 8.8.8.8]\n",
             "dns.nameserver[0]",
             EVERYWHERE,
         ),
         Cause::DnsFallbackDropped => (
-            "dns:\n  nameserver: ['et://node']\n  fallback: [8.8.8.8]\n",
+            "dns:\n  nameserver: ['ts://node']\n  fallback: [8.8.8.8]\n",
             "dns.fallback",
             EVERYWHERE,
         ),
@@ -100,6 +118,7 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
         ),
         Cause::ListenerSkipped => ("ss-config: \"not a url\"\n", "ss-config", EVERYWHERE),
         Cause::ListenerWithoutTls => (ANYTLS_CLIENT_AUTH, "listeners[0]", EVERYWHERE),
+        Cause::ListenerClientAuth => (UNKNOWN_CLIENT_AUTH, "listeners[0]", EVERYWHERE),
         Cause::PortOutOfRange => ("mixed-port: 70000\n", "mixed-port", EVERYWHERE),
         Cause::MitmSection => ("mitm: {enable: true, hostname: 5}\n", "mitm", EVERYWHERE),
         Cause::MitmLine => (
@@ -119,6 +138,17 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             LINUX,
         ),
         Cause::TunDnsMode => ("tun:\n  dns-mode: disabled\n", "tun.dns-mode", DESKTOP),
+        Cause::HostSetting => ("routing-mark: 7\n", "routing-mark", EXTENSIONS),
+        Cause::HostNodeOption => (
+            "proxies:\n  - {name: n, type: direct, routing-mark: 7}\n",
+            "proxies[0]",
+            EXTENSIONS,
+        ),
+        Cause::HostListenerOption => (
+            "listeners:\n  - {name: in, type: mixed, port: 7000, routing-mark: 7}\n",
+            "listeners[0]",
+            EXTENSIONS,
+        ),
     }
 }
 
@@ -126,7 +156,20 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
 fn every_cause_warns_only_where_mihomo_does_what_was_asked() {
     for &cause in Cause::ALL {
         let (text, path, platforms) = trigger(cause);
-        assert_warns_on(text, cause.code(), path, platforms);
+        if platforms != EXTENSIONS {
+            assert_warns_on(text, cause.code(), path, platforms);
+            continue;
+        }
+        for platform in Platform::ALL {
+            let reported: Vec<_> = loaded(text, platform)
+                .warnings()
+                .iter()
+                .map(|warning| (warning.level(), warning.code(), warning.path().to_owned()))
+                .collect();
+            let warning = (Level::Warning, cause.code(), path.to_owned());
+            let expected = platforms.contains(&platform).then_some(warning);
+            assert_eq!(reported, Vec::from_iter(expected), "{cause:?} {platform:?}");
+        }
     }
 }
 
@@ -137,11 +180,9 @@ fn each_tun_key_warns_where_mihomo_reads_it() {
         (
             NOWHERE,
             &[
-                "auto-redirect",
                 "include-package",
                 "exclude-package",
                 "include-android-user",
-                "auto-redirect-input-mark",
                 "iproute2-table-index",
             ],
         ),
@@ -175,6 +216,17 @@ listeners:
     allow-insecure: true
     certificate: cert.pem
     client-auth-type: none
+";
+
+const UNKNOWN_CLIENT_AUTH: &str = "\
+listeners:
+  - name: in
+    type: anytls
+    port: 7000
+    users: {alice: example}
+    certificate: cert.pem
+    private-key: key.pem
+    client-auth-type: requires-any
 ";
 
 #[test]
@@ -291,15 +343,17 @@ fn linux_warns_for_capture_lists_even_when_the_filter_is_inactive() {
 }
 
 fn check_route_set(key: &str) {
-    for (redirect, platforms) in [
-        ("", NOWHERE),
-        ("auto-redirect: false,", NOWHERE),
-        ("auto-redirect: true,", LINUX),
-        ("auto-route: false, auto-redirect: true,", NOWHERE),
+    for flags in [
+        "",
+        "auto-redirect: false,",
+        "auto-route: false, auto-redirect: true,",
     ] {
-        let text = format!("tun: {{{redirect} {key}: [routes]}}\n");
-        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), platforms);
+        let text = format!("tun: {{{flags} {key}: [routes]}}\n");
+        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), NOWHERE);
     }
+    let text = format!("tun: {{auto-redirect: true, {key}: [routes]}}\n");
+    let path = format!("tun.{key}");
+    assert!(!notices(&text).contains(&path), "{text}");
 }
 
 #[test]
@@ -350,13 +404,28 @@ fn tun_invalid_excluded_route_set_warns_even_without_redirect() {
 }
 
 #[test]
-fn tun_redirect_off_is_info() {
-    assert_warns_on(
+fn an_unusable_redirect_number_is_reported_and_loads_while_redirect_is_off() {
+    for key in [
+        "auto-redirect-input-mark",
+        "auto-redirect-output-mark",
+        "auto-redirect-iproute2-fallback-rule-index",
+    ] {
+        for flags in ["enable: false", "enable: true, auto-redirect: false"] {
+            let text = format!("tun: {{{flags}, {key}: -1}}\n");
+            assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), EVERYWHERE);
+        }
+    }
+}
+
+#[test]
+fn a_boolean_redirect_and_its_marks_are_not_reported() {
+    for text in [
         "tun: {auto-redirect: false}\n",
-        "unsupported_key",
-        "tun.auto-redirect",
-        NOWHERE,
-    );
+        "tun: {auto-redirect: true}\n",
+        "tun: {auto-redirect: true, auto-redirect-input-mark: 1, auto-redirect-output-mark: 2, auto-redirect-iproute2-fallback-rule-index: 3}\n",
+    ] {
+        assert!(notices(text).is_empty(), "{text}");
+    }
 }
 
 #[test]
@@ -474,7 +543,7 @@ fn a_note_on_the_default_tuic_listener_is_about_it() {
 #[test]
 fn a_node_set_aside_for_its_dialer_is_named() {
     let found = notice(
-        "proxies:\n  - {name: ts, type: easytier}\n  \
+        "proxies:\n  - {name: ts, type: zerotier}\n  \
          - {name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}\n",
         "proxy_quarantined",
         "proxies.b",
@@ -542,11 +611,11 @@ fn opened(profile: &Profile) -> Opened {
     let tunnels = profile.inbounds.tunnels.iter();
     (
         vec![
-            general.port,
-            general.socks_port,
-            general.mixed_port,
-            general.redir_port,
-            general.tproxy_port,
+            general.listen.port,
+            general.listen.socks_port,
+            general.listen.mixed_port,
+            general.listen.redir_port,
+            general.listen.tproxy_port,
         ],
         profile.dns.listen.clone(),
         listeners.collect(),
@@ -672,4 +741,111 @@ fn android_leaves_alone_what_it_can_open_and_what_is_off() {
         let text = format!("dns: {{enable: true, listen: '{listen}'}}\n");
         assert_eq!(loaded(&text, Android).dns.listen, "", "{listen}");
     }
+}
+
+#[test]
+fn platforms_are_grouped_by_kernel_and_by_who_owns_the_tun() {
+    for platform in Platform::ALL {
+        let (linux_kernel, host_owns_tun) = match platform {
+            Linux => (true, false),
+            Android | Ohos => (true, true),
+            Ios => (false, true),
+            Macos | Windows => (false, false),
+        };
+        assert_eq!(platform.linux_kernel(), linux_kernel, "{platform:?}");
+        assert_eq!(platform.host_owns_tun(), host_owns_tun, "{platform:?}");
+    }
+}
+
+#[test]
+fn mac_lists_apply_only_to_linux_auto_redirect() {
+    let active = "enable: true, auto-route: true, auto-redirect: true";
+    let linux = LoadOptions {
+        capabilities: on(Linux),
+        ..LoadOptions::default()
+    };
+    for key in ["include-mac-address", "exclude-mac-address"] {
+        for bad in [
+            "false",
+            "{}",
+            "'020000000001'",
+            "[1]",
+            "[null]",
+            "['00:00:00:00:00:01', '00-00:00:00:00:02']",
+            "['xyz']",
+            "['0000.0000.000g']",
+            "['0102030405']",
+        ] {
+            let text = format!("tun: {{{active}, {key}: {bad}}}");
+            assert!(
+                load_str(&text, &linux)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(key),
+                "{text}"
+            );
+        }
+        for (platform, flags) in [
+            (Macos, active),
+            (Android, active),
+            (Linux, "enable: false, auto-redirect: true"),
+            (Linux, "enable: true, auto-redirect: false"),
+            (
+                Linux,
+                "enable: true, auto-redirect: true, auto-route: false",
+            ),
+        ] {
+            let profile = loaded(&format!("tun: {{{flags}, {key}: ['bad']}}"), platform);
+            assert!(
+                profile
+                    .warnings()
+                    .iter()
+                    .any(|w| w.path() == format!("tun.{key}"))
+            );
+            assert!(
+                profile.tun.include_mac_address.is_empty()
+                    && profile.tun.exclude_mac_address.is_empty()
+            );
+        }
+    }
+    let text = format!(
+        "tun: {{{active}, include-mac-address: ['02:ab:00:00:00:01', '02-AB-00-00-00-01', '02ab.0000.0001', '02ab00000001'], exclude-mac-address: ['02ab00000001']}}"
+    );
+    let profile = loaded(&text, Linux);
+    assert_eq!(profile.tun.include_mac_address, [[2, 0xab, 0, 0, 0, 1]]);
+    assert_eq!(
+        profile.tun.exclude_mac_address,
+        profile.tun.include_mac_address
+    );
+    assert!(profile.warnings().is_empty());
+    let empty = loaded(
+        &format!("tun: {{{active}, include-mac-address: [], exclude-mac-address: []}}"),
+        Linux,
+    );
+    assert_eq!(empty.tun, loaded(&format!("tun: {{{active}}}"), Linux).tun);
+    assert!(empty.warnings().is_empty());
+}
+
+#[test]
+fn long_mac_addresses_are_reported_without_truncation() {
+    let profile = loaded(
+        "tun: {enable: true, auto-redirect: true, include-mac-address: ['01:02:03:04:05:06:07:08'], exclude-mac-address: ['0000.0000.0000.0000.0000.0000.0000.0000.0000.0000', '112233445566']}",
+        Linux,
+    );
+    assert!(profile.tun.include_mac_address.is_empty());
+    assert_eq!(
+        profile.tun.exclude_mac_address,
+        [[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]]
+    );
+    let warnings = profile.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.path() == "tun.include-mac-address" && w.message().contains("wider"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.path() == "tun.exclude-mac-address" && w.message().contains("ignored"))
+    );
 }

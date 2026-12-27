@@ -3,6 +3,7 @@ use serde_json::{Map, Value, json};
 use concord_common::options::{CONGESTION_CONTROLLERS, FindProcessMode, LogLevel, TunnelMode};
 
 use crate::dns::{CacheAlgorithm, EnhancedMode, FakeIpFilterMode};
+use crate::group::GroupKind;
 use crate::keys;
 use crate::proxy::{T0_PROXY_TYPES, T1_PROXY_TYPES, T2_PROXY_TYPES};
 use crate::rule::{T0_RULE_TYPES, T1_RULE_TYPES};
@@ -15,24 +16,11 @@ fn key_tiers(tiers: &keys::Tiers, defaults: Value) -> Value {
     json!({"t0": tiers.t0, "t1": tiers.t1, "t2": tiers.t2, "inert": tiers.inert, "defaults": defaults})
 }
 
-/// What a profile that leaves a key out gets, which is mihomo's default.
 fn section_defaults(section: &str) -> Value {
-    let dns = keys::dns_defaults();
-    Value::Object(match section {
-        "" => keys::general_defaults(),
-        "dns" => dns,
-        "dns.fallback-filter" => match dns.get("fallback-filter") {
-            Some(Value::Object(filter)) => filter.clone(),
-            _ => Map::new(),
-        },
-        "tun" => keys::tun_defaults(),
-        "sniffer" => keys::sniffer_defaults(),
-        "ntp" => keys::ntp_defaults(),
-        "geox-url" => keys::geox_defaults(),
-        "profile" => keys::profile_defaults(),
-        "mesh.tailscale" => keys::mesh_tailscale_defaults(),
-        _ => Map::new(),
-    })
+    if section.is_empty() {
+        return Value::Object(keys::general_defaults());
+    }
+    keys::default_at(section.split('.')).unwrap_or_else(|| json!({}))
 }
 
 fn names<T: Copy>(all: &[T], name: fn(T) -> &'static str) -> Value {
@@ -88,7 +76,7 @@ pub fn config_schema() -> Value {
     );
     schema.insert(
         "group-types".into(),
-        json!(["select", "url-test", "fallback", "load-balance", "smart"]),
+        names(&GroupKind::ALL, GroupKind::as_str),
     );
     schema.insert("proxy-groups".into(), key_tiers(&keys::GROUP, json!({})));
     Value::Object(schema)
@@ -143,7 +131,7 @@ mod tests {
         assert!(
             schema["proxy-types"]["t2"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "easytier"))
+                .is_some_and(|a| a.iter().any(|v| v == "zerotier"))
         );
     }
 
@@ -164,7 +152,7 @@ mod tests {
             assert_eq!(parse_enhanced(&mode).unwrap().as_str(), mode);
             let mut map = keys::dns_defaults();
             map.insert("enhanced-mode".into(), json!(mode));
-            assert!(DnsConfig::from_map(&map, true).is_ok(), "{mode}");
+            assert!(DnsConfig::read(&map, true).is_ok(), "{mode}");
         }
         for mode in listed("dns", "fake-ip-filter-mode") {
             assert_eq!(parse_filter_mode(&mode).unwrap().as_str(), mode);

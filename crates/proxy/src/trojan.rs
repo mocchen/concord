@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketBuf, PacketSession,
 };
 use concord_config::proxy::{ProxyDef, TrojanOpts};
 use sha2::{Digest, Sha224};
@@ -108,6 +108,14 @@ impl Trojan {
 impl Outbound for Trojan {
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
+    fn reset_sessions(&self) {
+        self.link.stack.reset_sessions();
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
@@ -287,7 +295,7 @@ pub(crate) fn build(
     )?;
     Ok(Arc::new(Trojan {
         info: link.egress.info(
-            OutboundKind::Trojan,
+            def.kind.outbound_kind(),
             &opts.server,
             opts.port,
             def.common.udp,

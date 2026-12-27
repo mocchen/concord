@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::dial::MUX_DIALS;
+use concord_common::dial::{MUX_DIALS, enter_dial};
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks,
+    Address, BoxStream, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks, UdpIp,
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
@@ -35,6 +35,10 @@ impl Outbound for Muxed {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.inner.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let scope = DialScope::from_cx(cx);
         let stream = self.client.connect_tcp(dst, &scope).await?;
@@ -60,6 +64,14 @@ impl Outbound for Muxed {
         )))
     }
 
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
+        self.inner.resolve_udp(cx, host).await
+    }
+
+    async fn exchange_dns(&self, cx: &DialCx<'_>, query: &[u8]) -> Option<io::Result<Vec<u8>>> {
+        self.inner.exchange_dns(cx, query).await
+    }
+
     fn multi_destination_udp(&self) -> bool {
         !self.only_tcp || self.inner.multi_destination_udp()
     }
@@ -82,13 +94,7 @@ fn dial_through(inner: Arc<dyn Outbound>) -> MuxDialFn {
     Arc::new(move |target: Address| {
         let inner = inner.clone();
         Box::pin(async move {
-            let node = &inner.info().name;
-            let mut dialing = MUX_DIALS.try_with(Clone::clone).unwrap_or_default();
-            // By instance: two nodes of different providers may share a name.
-            if dialing.iter().any(|seen| Arc::ptr_eq(seen, node)) {
-                return Err(CoreError::DialerLoop(node.to_string()).into());
-            }
-            dialing.push(node.clone());
+            let dialing = enter_dial(&MUX_DIALS, &inner.info().name)?;
             let scope = current_dial_scope().unwrap_or_default();
             let cx = scope.cx()?;
             MUX_DIALS.scope(dialing, inner.connect(&cx, &target)).await
@@ -100,6 +106,7 @@ pub(crate) fn wrap(
     inner: Arc<dyn Outbound>,
     opts: &SmuxOpts,
     tasks: &Tasks,
+    h2_windows: Option<concord_common::H2WindowLimit>,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     let brutal = opts
         .brutal
@@ -111,7 +118,7 @@ pub(crate) fn wrap(
         });
     let protocol =
         MuxProtocol::parse(&opts.protocol).map_err(|err| BuildError::invalid(err.to_string()))?;
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         SingMuxOptions {
             protocol,
             max_connections: opts.max_connections as usize,
@@ -123,6 +130,7 @@ pub(crate) fn wrap(
         },
         dial_through(inner.clone()),
         tasks.clone(),
+        h2_windows,
     );
     let mut info = inner.info().clone();
     info.udp = info.udp || !opts.only_tcp;
@@ -140,7 +148,7 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use concord_common::{Initiator, OutboundKind};
+    use concord_common::{CoreError, Initiator, OutboundKind};
 
     use super::*;
     use crate::reject::Reject;
@@ -168,9 +176,33 @@ mod tests {
             self.closed.associate(cx, hint).await
         }
 
+        async fn resolve_udp(&self, _: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
+            Some(Err(io::Error::other(host.to_owned())))
+        }
+
+        async fn exchange_dns(&self, _: &DialCx<'_>, query: &[u8]) -> Option<io::Result<Vec<u8>>> {
+            Some(Ok(query.to_vec()))
+        }
+
         fn link_changed(&self) {
             self.links.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn what_a_node_resolves_itself_is_put_to_the_node_under_the_mux() {
+        let tracked = crate::testing::Tracked::new();
+        let inner = Arc::new(Heard {
+            closed: Reject::new("inner", OutboundKind::Reject),
+            links: AtomicUsize::new(0),
+        });
+        let muxed = wrap(inner, &SmuxOpts::default(), &tracked.tasks, None).unwrap();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let answer = muxed.resolve_udp(&cx, "inside.test").await;
+        assert_eq!(answer.unwrap().unwrap_err().to_string(), "inside.test");
+        let reply = muxed.exchange_dns(&cx, b"query").await;
+        assert_eq!(reply.unwrap().unwrap(), b"query");
     }
 
     #[tokio::test]
@@ -180,7 +212,7 @@ mod tests {
             closed: Reject::new("inner", OutboundKind::Reject),
             links: AtomicUsize::new(0),
         });
-        let muxed = wrap(inner.clone(), &SmuxOpts::default(), &tracked.tasks).unwrap();
+        let muxed = wrap(inner.clone(), &SmuxOpts::default(), &tracked.tasks, None).unwrap();
         muxed.link_changed();
         assert_eq!(inner.links.load(Ordering::SeqCst), 1);
     }
@@ -274,9 +306,9 @@ mod tests {
         let env = crate::testing::test_env();
         let cx = DialCx::new(&env, Initiator::Proxy, None);
         let (outer, inner) = (through("same"), through("same"));
-        let muxed_inner = wrap(inner, &SmuxOpts::default(), &tracked.tasks).unwrap();
+        let muxed_inner = wrap(inner, &SmuxOpts::default(), &tracked.tasks, None).unwrap();
         assert!(outer.next.set(muxed_inner).is_ok());
-        let muxed = wrap(outer, &SmuxOpts::default(), &tracked.tasks).unwrap();
+        let muxed = wrap(outer, &SmuxOpts::default(), &tracked.tasks, None).unwrap();
 
         let dst = Address::new("10.0.0.1", 80);
         let err = muxed.connect(&cx, &dst).await.err().unwrap();
@@ -295,8 +327,8 @@ mod tests {
                 ..SmuxOpts::default()
             };
             let (a, b) = (through("a"), through("b"));
-            let muxed_a = wrap(a.clone(), &opts, &tracked.tasks).unwrap();
-            let muxed_b = wrap(b.clone(), &opts, &tracked.tasks).unwrap();
+            let muxed_a = wrap(a.clone(), &opts, &tracked.tasks, None).unwrap();
+            let muxed_b = wrap(b.clone(), &opts, &tracked.tasks, None).unwrap();
             assert!(a.next.set(muxed_b.clone()).is_ok());
             assert!(b.next.set(muxed_a.clone()).is_ok());
 
@@ -327,7 +359,7 @@ mod tests {
             dials: dials.clone(),
             streams_accepted: streams_accepted.clone(),
         });
-        let muxed = wrap(inner, &SmuxOpts::default(), &tracked.tasks).unwrap();
+        let muxed = wrap(inner, &SmuxOpts::default(), &tracked.tasks, None).unwrap();
         let env = crate::testing::test_env();
         let dst = Address::new("10.0.0.1", 80);
 

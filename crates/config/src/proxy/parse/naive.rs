@@ -2,7 +2,7 @@ use super::*;
 
 const CONGESTION: &[&str] = &["", "bbr", "cubic", "reno"];
 
-pub(super) fn parse(f: &mut Fields<'_>, caps: &Capabilities) -> R<NaiveOpts> {
+pub(super) fn parse(f: &mut Fields<'_>) -> R<NaiveOpts> {
     let (server, port) = server_port(f)?;
     f.ignore("alpn", "NaiveProxy negotiates h2 or h3 itself");
     f.ignore(
@@ -14,7 +14,7 @@ pub(super) fn parse(f: &mut Fields<'_>, caps: &Capabilities) -> R<NaiveOpts> {
             return quarantine(format!("option '{key}' is not supported on naive"));
         }
     }
-    let mut tls = tls_without_reality(f, "sni", caps)?;
+    let mut tls = tls_without_reality(f, "sni")?;
     tls.enabled = true;
     tls.alpn.clear();
     tls.alpn_set = false;
@@ -24,16 +24,11 @@ pub(super) fn parse(f: &mut Fields<'_>, caps: &Capabilities) -> R<NaiveOpts> {
         return quarantine("quic-congestion-control 'bbr2' is not supported by this core");
     }
     if !CONGESTION.contains(&quic_congestion_control.as_str()) {
-        return Err(Fail::Hard(ConfigError::new(
-            "'quic-congestion-control': unknown quic congestion control",
-        )));
+        return Err(Fail::Hard(ConfigError::new(format!(
+            "'quic-congestion-control': unknown quic congestion control: {quic_congestion_control}"
+        ))));
     }
-    let version = f.u32("udp-over-tcp-version")?;
-    let Ok(udp_over_tcp_version) = u8::try_from(version) else {
-        return Err(Fail::Hard(ConfigError::new(
-            "'udp-over-tcp-version': unknown udp over tcp protocol version",
-        )));
-    };
+    let udp_over_tcp_version = uot_version(f, "udp-over-tcp-version")?;
     Ok(NaiveOpts {
         server,
         port,

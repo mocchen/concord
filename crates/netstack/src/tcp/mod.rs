@@ -1,3 +1,4 @@
+mod ceilings;
 mod icmp;
 mod rate;
 mod recovery;
@@ -14,13 +15,14 @@ use std::net::SocketAddr;
 use std::task::Waker;
 
 use crate::attach::Gather;
+use crate::bbr::CaState;
 use crate::buffer::{ChunkPool, Reassembly};
 use crate::cc::{Congestion, Controller, Rtt};
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{
-    FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, IPV4_HEADER, IPV6_HEADER, L4Checksum, MAX_SACK_BLOCKS,
-    TCP_HEADER, TcpOptions, TcpSegment,
+    FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, L4Checksum, MAX_SACK_BLOCKS, TCP_HEADER, TcpOptions,
+    TcpSegment, ip_header_len,
 };
 use rate::{Delivery, Stamp};
 
@@ -112,13 +114,6 @@ pub(crate) enum State {
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Open,
-    Recovery,
-    Loss,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Sent {
     start: Seq,
@@ -158,6 +153,8 @@ struct Probe {
     end: Seq,
     retrans: bool,
 }
+
+pub use ceilings::TcpBufferCeilings;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TcpConfig {
@@ -260,7 +257,7 @@ pub(crate) struct Tcb {
     rack: Rack,
     probe: Option<Probe>,
     cc: Controller,
-    phase: Phase,
+    phase: CaState,
     recover: Seq,
     prr_delivered: u32,
     prr_out: u32,
@@ -290,12 +287,7 @@ pub(crate) struct Tcb {
 }
 
 fn mss_for(mtu: usize, remote: SocketAddr) -> u32 {
-    let ip = if remote.is_ipv4() {
-        IPV4_HEADER
-    } else {
-        IPV6_HEADER
-    };
-    (mtu.saturating_sub(ip + TCP_HEADER) as u32).max(MIN_MSS)
+    (mtu.saturating_sub(ip_header_len(remote.ip()) + TCP_HEADER) as u32).max(MIN_MSS)
 }
 
 fn window_shift(max: usize) -> u8 {
@@ -393,7 +385,7 @@ impl Tcb {
             },
             probe: None,
             cc: Controller::new(config.congestion, mss, iss.0, now),
-            phase: Phase::Open,
+            phase: CaState::Open,
             recover: iss,
             prr_delivered: 0,
             prr_out: 0,

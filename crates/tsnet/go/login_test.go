@@ -13,10 +13,10 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/tsnet"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/tsnet"
 )
 
 type trackedLogin struct {
@@ -268,8 +268,7 @@ func TestALoginThatWaitsForApprovalIsOver(t *testing.T) {
 }
 
 func TestTheBackendIsRestartedOnlyWhenAskedForAFreshLinkOrAfterALogout(t *testing.T) {
-	yes := true
-	n := &node{cfg: nodeConfig{AuthKey: "tskey-auth-k", AcceptRoutes: &yes, ExitNode: "auto:any"}}
+	n := &node{cfg: nodeConfig{AuthKey: "tskey-auth-k", AcceptRoutes: true, ExitNode: "auto:any"}}
 	n.server = &tsnet.Server{Hostname: "laptop", ControlURL: "https://hs.test"}
 	for _, c := range []struct {
 		name      string

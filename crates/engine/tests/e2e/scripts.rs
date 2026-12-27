@@ -1,3 +1,4 @@
+#[cfg(feature = "script")]
 use std::time::Instant;
 
 use super::*;
@@ -15,7 +16,7 @@ const SCRIPTS: [(&str, &str); 3] = [
 async fn scripted(rules: &str) -> (Rig, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
     let (a_port, a) = upstream_socks().await;
     let (b_port, b) = upstream_socks().await;
-    let rig = Rig::new();
+    let rig = rig();
     let resources = rig.home.path().join("mitm/resources");
     std::fs::create_dir_all(&resources).unwrap();
     for (name, source) in SCRIPTS {
@@ -49,6 +50,7 @@ async fn echoes(rig: &Rig) {
     assert_eq!(&reply, b"ping");
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_script_rule_routes_by_its_verdict_and_a_failing_one_does_not_match() {
     let (rig, a, b) =
@@ -71,6 +73,7 @@ async fn a_rule_naming_no_script_loads_and_never_matches() {
     assert_eq!((lock(&a).len(), lock(&b).len()), (0, 1));
 }
 
+#[cfg(feature = "script")]
 async fn ask(port: u16, name: &str) -> [u8; 4] {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     socket
@@ -85,12 +88,13 @@ async fn ask(port: u16, name: &str) -> [u8; 4] {
     last_a_record(&buf[..len])
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dns_script_answers_and_one_that_fails_or_runs_out_of_time_leaves_the_name_to_dns() {
     let nameserver = super::mitm::nameserver_answering([10, 0, 0, 1]).await;
     let named = super::mitm::nameserver_answering([10, 0, 0, 2]).await;
     let port = port_to_bind_later();
-    let rig = Rig::new();
+    let rig = rig();
     let resources = rig.home.path().join("mitm/resources");
     std::fs::create_dir_all(&resources).unwrap();
     let pick = format!(
@@ -126,12 +130,13 @@ async fn a_dns_script_answers_and_one_that_fails_or_runs_out_of_time_leaves_the_
     rig.engine.shutdown().await;
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dns_script_reaching_its_own_domain_does_not_wait_on_itself() {
     let nameserver = super::mitm::nameserver_answering([127, 0, 0, 1]).await;
     let (server, hits) = http_server(HashMap::from([("/ip", "192.0.2.9".to_string())])).await;
     let port = port_to_bind_later();
-    let rig = Rig::new();
+    let rig = rig();
     let resources = rig.home.path().join("mitm/resources");
     std::fs::create_dir_all(&resources).unwrap();
     let own = format!(

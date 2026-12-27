@@ -14,8 +14,8 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Why an engine call failed. A caller branches on the variant; the text is for people.
 #[derive(Debug)]
 pub enum Failure {
-    /// The profile did not apply; when `fell_back`, the built-in default runs in its place,
-    /// otherwise the config in force stays.
+    /// The profile did not apply; when `fell_back`, the built-in default, which refuses every
+    /// connection, runs in its place, otherwise the config in force stays.
     ConfigRejected {
         message: String,
         source: Option<Arc<dyn std::error::Error + Send + Sync>>,
@@ -49,6 +49,14 @@ pub enum Failure {
     GeoUpdating(String),
     EngineBusy(&'static str),
     TeardownOwed,
+    /// A replay found no saved apply in the home, or, with `damaged`, one it cannot read.
+    NoSavedApply {
+        damaged: Option<String>,
+    },
+    /// The file an apply names no longer holds what the host wrote there.
+    ProfileChanged {
+        path: String,
+    },
     Config(ConfigError),
     Io(io::Error),
     Core(String),
@@ -73,6 +81,15 @@ impl std::fmt::Display for Failure {
             Failure::EngineBusy(reason) => write!(f, "engine is busy: {reason}"),
             Failure::TeardownOwed => {
                 f.write_str("previous engine shutdown was cancelled; call shutdown before init")
+            }
+            Failure::NoSavedApply { damaged: None } => {
+                f.write_str("the home holds no saved apply; the host has to apply a profile")
+            }
+            Failure::NoSavedApply {
+                damaged: Some(reason),
+            } => write!(f, "the saved apply cannot be read: {reason}"),
+            Failure::ProfileChanged { path } => {
+                write!(f, "{path} does not have the SHA-256 the apply gives")
             }
             Failure::Config(err) => write!(f, "{err}"),
             Failure::Io(err) => write!(f, "{err}"),
@@ -101,6 +118,8 @@ impl std::error::Error for Failure {
             | Failure::GeoUpdating(_)
             | Failure::EngineBusy(_)
             | Failure::TeardownOwed
+            | Failure::NoSavedApply { .. }
+            | Failure::ProfileChanged { .. }
             | Failure::Core(_) => None,
         }
     }

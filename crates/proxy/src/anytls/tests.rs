@@ -93,10 +93,28 @@ async fn a_session_made_across_a_reset_is_not_kept() {
     drop(outbound.connect(&cx, &target).await.unwrap());
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        2,
-        "the next stream went over the session made before the reset"
+        1,
+        "the dial the reset ended still reached the server"
     );
     assert!(outcome.is_err());
+}
+
+#[tokio::test]
+async fn an_idle_session_that_ended_before_its_stream_opened_is_replaced() {
+    let (port, accepted) = silent_server().await;
+    let outbound = node(port);
+    let target = Address::new("example.test", 80);
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let first = outbound.connect(&cx, &target).await.unwrap();
+    let session = outbound.pool.single_session().unwrap();
+    drop(first);
+    // Cancelled without `close`: the pool still lists it, as it does between a session ending
+    // and leaving the pool.
+    session.die.cancel();
+    let second = outbound.connect(&cx, &target).await;
+    second.expect("the dial failed on the session it took from the pool");
+    assert!(concord_test_support::eventually(|| accepted.load(Ordering::SeqCst) == 2).await);
 }
 
 #[tokio::test]
@@ -257,7 +275,8 @@ async fn sid_exhaustion_retires_session_and_dials_fresh_connection() {
     let cx = DialCx::new(&env, Initiator::Direct, None);
 
     // 1. Open stream 1 on connection 1 and return session 1 to idle.
-    let s1 = outbound.connect(&cx, &target).await.unwrap();
+    let mut s1 = outbound.connect(&cx, &target).await.unwrap();
+    s1.write_all(b"x").await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
             .await
@@ -277,7 +296,8 @@ async fn sid_exhaustion_retires_session_and_dials_fresh_connection() {
 
     // 2. Move allocator near u32::MAX: issue u32::MAX - 1, then u32::MAX (last legal sid).
     session1.set_next_sid(u32::MAX - 1);
-    let s_prev = outbound.connect(&cx, &target).await.unwrap();
+    let mut s_prev = outbound.connect(&cx, &target).await.unwrap();
+    s_prev.write_all(b"x").await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
             .await
@@ -294,7 +314,8 @@ async fn sid_exhaustion_retires_session_and_dials_fresh_connection() {
     .await
     .unwrap();
 
-    let s_last = outbound.connect(&cx, &target).await.unwrap();
+    let mut s_last = outbound.connect(&cx, &target).await.unwrap();
+    s_last.write_all(b"x").await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
             .await
@@ -324,7 +345,8 @@ async fn sid_exhaustion_retires_session_and_dials_fresh_connection() {
     );
 
     // 3. Next pooled dial follows normal pool selection and opens connection 2 with sid = 1.
-    let s_new = outbound.connect(&cx, &target).await.unwrap();
+    let mut s_new = outbound.connect(&cx, &target).await.unwrap();
+    s_new.write_all(b"x").await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), syn_rx.recv())
             .await

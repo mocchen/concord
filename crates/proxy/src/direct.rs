@@ -49,7 +49,7 @@ impl Outbound for Direct {
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         if let Some(policy) = cx.env.mesh_policy(dst) {
             let mut inner = cx.enter(&self.info.name)?;
-            inner.reached = cx.reached;
+            (inner.reached, inner.carrier) = (cx.reached, cx.carrier);
             return cx.env.nodes.dial_via(policy, &inner, dst).await;
         }
         if let (Some(guard), Some((src, arrived_at))) = (&self.loopback, cx.inbound) {
@@ -93,10 +93,10 @@ impl Outbound for Direct {
 }
 
 /// A `direct` node of the profile, which dials the addresses its `ip-version` names.
-pub(crate) fn info_of(egress: &Egress) -> OutboundInfo {
+pub(crate) fn info_of(egress: &Egress, kind: OutboundKind) -> OutboundInfo {
     OutboundInfo {
         ip_version: egress.version(),
-        ..info(egress.name().clone(), OutboundKind::Direct)
+        ..info(egress.name().clone(), kind)
     }
 }
 

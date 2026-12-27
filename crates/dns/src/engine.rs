@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use concord_common::dns_relay::DnsHijack;
-use concord_common::mesh::MeshClaims;
+use concord_common::mesh::{MeshClaims, NameClaim};
 use concord_common::{
     CoreError, DnsMode, EventSink, Host, HostResolver, Initiator, IpVersion, LookupIps, SockOpts,
     SocketFactory,
@@ -37,6 +37,9 @@ pub struct ResolverDeps {
     pub sock_opts: SockOpts,
     pub ipv6: bool,
     pub store_fake_ip: bool,
+    /// Answers each group caches where the profile sets no `cache-max-size`; unset keeps the
+    /// resolver's own.
+    pub cache_entries: Option<std::num::NonZeroUsize>,
     /// Where the resolver's queries, connection drivers and QUIC endpoints run.
     pub tasks: concord_common::Tasks,
     pub scripts: Arc<dyn concord_common::scripts::ScriptHooks>,
@@ -60,6 +63,7 @@ impl ResolverDeps {
             sock_opts: self.sock_opts.clone(),
             ipv6: self.ipv6,
             store_fake_ip: false,
+            cache_entries: self.cache_entries,
             tasks: self.tasks.clone(),
             scripts: self.scripts.clone(),
             mesh: None,
@@ -99,54 +103,38 @@ pub struct DnsMemory {
 
 impl Resolver {
     pub fn memory_usage(&self) -> DnsMemory {
-        let (used, limit, bytes) = self.main.cache_usage();
+        let (used_main, limit, bytes) = self.main.cache_usage();
         let mut groups = std::collections::HashSet::from([Arc::as_ptr(&self.main)]);
-        let resolvers = std::iter::once(self).chain(self.own.as_deref());
-        let cache = resolvers
-            .clone()
+        let cache = self
+            .with_own()
             .flat_map(Self::groups)
             .filter(|group| groups.insert(Arc::as_ptr(group)))
-            .try_fold((used, bytes), |(entries, bytes), group| {
+            .try_fold((used_main, bytes), |(entries, bytes), group| {
                 let (n, _, size) = group.try_cache_usage()?;
                 Some((entries.checked_add(n)?, bytes.checked_add(size)?))
             });
-        let mut pools = std::collections::HashSet::new();
-        let mut storage = Some(0u64);
-        let mut family = |v6| {
-            let mut total = None;
-            for resolver in resolvers.clone() {
-                let enhancer = &resolver.enhancer;
-                let pool = if v6 { &enhancer.pool6 } else { &enhancer.pool4 };
-                let Some(pool) = pool else { continue };
-                if !pools.insert(Arc::as_ptr(pool)) {
-                    continue;
-                }
-                let Some((n, limit, size)) = pool.memory_usage() else {
-                    storage = None;
-                    return None;
-                };
-                storage = storage.and_then(|bytes| bytes.checked_add(size));
-                let (used, capacity) = total.unwrap_or((0u64, 0u64));
-                total = Some((used.checked_add(n)?, capacity.checked_add(limit)?));
-            }
-            total
-        };
-        let fake_ip_v4 = family(false);
-        let fake_ip_v6 = family(true);
+        let family = |pool: &Option<Arc<FakeIpPool>>| pool.as_ref().map(|p| p.memory_usage());
+        let v4 = family(&self.enhancer.pool4);
+        let v6 = family(&self.enhancer.pool6);
+        let storage = [v4, v6]
+            .into_iter()
+            .flatten()
+            .map(|usage| usage.map(|(_, _, size)| size))
+            .reduce(|one, other| one?.checked_add(other?));
+        let used = |(used, limit, _)| (used, limit);
         DnsMemory {
-            main_cache: (used, limit),
+            main_cache: (used_main, limit),
             cache_entries: cache.map(|(entries, _)| entries),
             cache_storage_bytes: cache.map(|(_, bytes)| bytes),
-            fake_ip_v4,
-            fake_ip_v6,
-            fake_ip_storage_bytes: storage.filter(|_| !pools.is_empty()),
+            fake_ip_v4: v4.flatten().map(used),
+            fake_ip_v6: v6.flatten().map(used),
+            fake_ip_storage_bytes: storage.flatten(),
         }
     }
 
     pub fn set_ipv6(&self, enabled: bool) {
-        self.ipv6.store(enabled, Ordering::Relaxed);
-        if let Some(own) = &self.own {
-            own.set_ipv6(enabled);
+        for resolver in self.with_own() {
+            resolver.ipv6.store(enabled, Ordering::Relaxed);
         }
     }
 
@@ -168,14 +156,6 @@ impl Resolver {
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_fake(ip))
-    }
-
-    pub fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
-        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.exists(ip))
-    }
-
-    pub fn is_fake_broadcast_ip(&self, ip: IpAddr) -> bool {
-        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_broadcast(ip))
     }
 
     pub fn fake_ip_reverse(&self, ip: IpAddr) -> Option<Host> {
@@ -257,9 +237,11 @@ impl Resolver {
         self.clear_groups();
     }
 
+    /// Queries still in flight went out on the old network, so no later one may join them.
     pub fn reset_connections(&self) {
         self.system.flush();
         self.reset_clients();
+        self.forget_flights();
     }
 
     pub fn reset_connections_and_clear_cache(&self) {
@@ -269,20 +251,20 @@ impl Resolver {
     }
 
     fn clear_groups(&self) {
-        for group in self.groups() {
+        for group in self.with_own().flat_map(Self::groups) {
             group.clear_cache();
         }
-        if let Some(own) = &self.own {
-            own.clear_groups();
+    }
+
+    fn forget_flights(&self) {
+        for group in self.with_own().flat_map(Self::groups) {
+            group.forget_flights();
         }
     }
 
     fn reset_clients(&self) {
-        for client in &self.clients {
+        for client in self.with_own().flat_map(|resolver| &resolver.clients) {
             client.reset();
-        }
-        if let Some(own) = &self.own {
-            own.reset_clients();
         }
     }
 
@@ -291,8 +273,8 @@ impl Resolver {
         self.reset_connections_and_clear_cache();
     }
 
-    pub fn set_system_blacklist(&self, ips: Vec<IpAddr>) {
-        self.system.set_blacklist(ips);
+    fn with_own(&self) -> impl Iterator<Item = &Resolver> {
+        std::iter::once(self).chain(self.own.as_deref())
     }
 
     fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {
@@ -372,31 +354,8 @@ impl Resolver {
         {
             return Ok(found);
         }
-        if let Some(ips) = lookup.ips() {
-            let found = split(ips);
-            match version {
-                IpVersion::Ipv4 if !found.v4.is_empty() => {
-                    return Ok(LookupIps {
-                        v4: found.v4,
-                        v6: Vec::new(),
-                    });
-                }
-                IpVersion::Ipv6 if !found.v6.is_empty() => {
-                    return Ok(LookupIps {
-                        v4: Vec::new(),
-                        v6: found.v6,
-                    });
-                }
-                IpVersion::Ipv4 | IpVersion::Ipv6 => {}
-                _ => return Ok(found),
-            }
-        }
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            let ip = concord_common::addr::unmap(ip);
-            return match (version, ip.is_ipv4()) {
-                (IpVersion::Ipv4, false) | (IpVersion::Ipv6, true) => Err(version_error()),
-                _ => Ok(split(vec![ip])),
-            };
+        if let Some(found) = local(lookup.ips(), host, version)? {
+            return Ok(found);
         }
         if self.mesh.is_some()
             && let ipv6 = self.ipv6.load(Ordering::Relaxed)
@@ -411,6 +370,71 @@ impl Resolver {
             _ if self.ipv6.load(Ordering::Relaxed) => group.lookup_dual(host, initiator).await,
             _ => group.lookup_v4(host, initiator).await,
         }
+    }
+}
+
+impl Resolver {
+    fn cached_with(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+        view: &Scope,
+    ) -> Option<io::Result<LookupIps>> {
+        let ipv6 = self.ipv6.load(Ordering::Relaxed);
+        if version == IpVersion::Ipv6 && !ipv6 {
+            return Some(Err(CoreError::Ipv6Disabled.into()));
+        }
+        let lookup = self.hosts.lookup(host);
+        if !matches!(view, Scope::Inner) && lookup.script().is_some() {
+            return None;
+        }
+        match local(lookup.ips(), host, version) {
+            Ok(None) => {}
+            answered => return answered.transpose(),
+        }
+        if let Some(mesh) = self.mesh.as_deref()
+            && mesh.name(host) != NameClaim::No
+        {
+            return None;
+        }
+        let v4 = version != IpVersion::Ipv6;
+        let v6 = version == IpVersion::Ipv6 || (version != IpVersion::Ipv4 && ipv6);
+        self.group_for(initiator).cached_ips(host, v4, v6)
+    }
+}
+
+fn local(
+    hosts: Option<Vec<IpAddr>>,
+    host: &str,
+    version: IpVersion,
+) -> io::Result<Option<LookupIps>> {
+    if let Some(ips) = hosts {
+        let found = split(ips);
+        match version {
+            IpVersion::Ipv4 if !found.v4.is_empty() => {
+                return Ok(Some(LookupIps {
+                    v4: found.v4,
+                    v6: Vec::new(),
+                }));
+            }
+            IpVersion::Ipv6 if !found.v6.is_empty() => {
+                return Ok(Some(LookupIps {
+                    v4: Vec::new(),
+                    v6: found.v6,
+                }));
+            }
+            IpVersion::Ipv4 | IpVersion::Ipv6 => {}
+            _ => return Ok(Some(found)),
+        }
+    }
+    let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
+        return Ok(None);
+    };
+    let ip = concord_common::addr::unmap(ip);
+    match (version, ip.is_ipv4()) {
+        (IpVersion::Ipv4, false) | (IpVersion::Ipv6, true) => Err(version_error()),
+        _ => Ok(Some(split(vec![ip]))),
     }
 }
 
@@ -438,6 +462,17 @@ where
         held.as_ref()
             .lookup_with(host, version, initiator, &self.1)
             .await
+    }
+
+    fn cached(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        (self.0)()?
+            .as_ref()
+            .cached_with(host, version, initiator, &self.1)
     }
 
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {
@@ -484,6 +519,15 @@ impl HostResolver for Resolver {
     ) -> io::Result<LookupIps> {
         self.lookup_with(host, version, initiator, &Scope::Live)
             .await
+    }
+
+    fn cached(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        self.cached_with(host, version, initiator, &Scope::Live)
     }
 
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {

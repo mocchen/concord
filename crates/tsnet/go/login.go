@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/tsconst"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/tsconst"
 )
 
 // loginTimeout is how long a request may go without a link before it is reported as failed:
@@ -212,9 +212,7 @@ func (n *node) restartOptions(asked bool, heldURL string, current *ipn.Prefs) (i
 	prefs.Hostname = n.server.Hostname
 	prefs.ControlURL = n.server.ControlURL
 	if current.LoggedOut {
-		if mp := n.prefs(); mp != nil {
-			prefs.ApplyEdits(mp)
-		}
+		prefs.ApplyEdits(n.prefs())
 	}
 	return ipn.Options{UpdatePrefs: prefs}, true
 }

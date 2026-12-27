@@ -20,7 +20,7 @@ pub use detect::inspect_rule_set;
 
 use crate::domain_set::{DomainSet, DomainSetBuilder};
 use crate::error::FormatError;
-use crate::eval::{Ev, EvResult};
+use crate::eval::{Ev, EvResult, Names};
 use crate::geo::{GeoFile, GeoStore};
 use crate::mrs::{self, MrsBehavior, MrsPayload};
 use crate::prog::Prog;
@@ -212,6 +212,13 @@ impl RuleSet {
         }
     }
 
+    pub fn ip_ranges(&self) -> Option<&IpCidrSet> {
+        match &self.body {
+            Body::Ip(set) => Some(set),
+            _ => None,
+        }
+    }
+
     /// Entries that were accepted.
     pub fn count(&self) -> usize {
         self.count
@@ -379,9 +386,11 @@ impl RuleSet {
             ..RouteState::default()
         };
         static EMPTY_URLS: crate::runs::UrlSet = crate::runs::UrlSet::empty();
+        let names = Names::of(&state);
         let mut ev = Ev::new(
             &flow,
             &state,
+            &names,
             geo,
             0,
             0,

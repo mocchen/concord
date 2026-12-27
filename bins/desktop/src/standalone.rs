@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use concord_api::{Control, ControlService, Delivery, EventStream};
-use concord_proto::ApiError;
-use concord_proto::types::{CoreInitParams, Empty, LogEntry, LogLevel, LogWatchParams};
+use concord_proto::types::{CoreInitParams, LogEntry, LogLevel, LogWatchParams};
+use concord_proto::{ApiError, ErrorData};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -160,12 +160,25 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
         memory_report_only: options.memory_report_only,
         ..Default::default()
     });
+    point(control, options).map_err(|err| err.to_string())?;
     load(control, options, &home).await?;
     control
-        .engine_start(Empty {})
+        .engine_start(Default::default())
         .await
         .map_err(|err| err.to_string())?;
     Ok(home)
+}
+
+/// Tells the core which file a reload reads, so that it, not each reload, picks it.
+fn point(control: &Control, options: &Options) -> std::io::Result<()> {
+    let config = options.config.as_deref().map(absolute).transpose()?;
+    control.set_started_from(config);
+    Ok(())
+}
+
+fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(path)
+        .map_err(|err| std::io::Error::new(err.kind(), format!("{}: {err}", path.display())))
 }
 
 /// Applies the profile `-f` names, which the working copy takes once it is installed, or the
@@ -173,18 +186,33 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
 /// leaves the running config and the working copy alone.
 async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), String> {
     let source = match options.config.as_deref() {
-        Some(config) => {
-            let source = std::path::absolute(config)
-                .map_err(|err| format!("{}: {err}", config.display()))?;
-            control.set_profile_source(source.clone());
-            source
-        }
+        Some(config) => absolute(config).map_err(|err| err.to_string())?,
         None => home.join(CONFIG_FILE),
     };
-    let applied = control
+    let applied = match control
         .reload_profile_as(concord_api::Origin::Host, concord_api::Reload::Started)
         .await
-        .map_err(|err| format!("{}: {err}", source.display()))?;
+    {
+        Ok(applied) => applied,
+        // A profile that loads but cannot be built falls back while no config is in force: the
+        // core runs the built-in default, which a controller can replace.
+        Err(err)
+            if matches!(
+                err.data,
+                ErrorData::Rejected {
+                    fell_back: Some(true),
+                    ..
+                }
+            ) =>
+        {
+            eprintln!(
+                "[ERROR] {}: {err}; running the built-in default",
+                source.display()
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(format!("{}: {err}", source.display())),
+    };
     for warning in applied.warnings {
         eprintln!("[WARNING] {}: {}", warning.path, warning.message);
     }
@@ -332,7 +360,7 @@ mod tests {
         let bus = concord_api::EventBus::new();
         let engine = concord_engine::Engine::new(concord_engine::EngineConfig {
             sink: bus.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(concord_platform::NativePlatform::new()),
         });
         let control = Control::new(
@@ -416,6 +444,49 @@ mod tests {
         control.shutdown().await;
     }
 
+    async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), String> {
+        point(control, options).map_err(|err| err.to_string())?;
+        super::load(control, options, home).await
+    }
+
+    fn run_options(home: &Path, config: Option<&str>) -> Options {
+        Options {
+            config: config.map(|name| home.join(name)),
+            home: home.to_path_buf(),
+            memory_watchdog: None,
+            memory_limit: None,
+            memory_safety_margin: None,
+            memory_report_only: None,
+        }
+    }
+
+    async fn general(control: &Control) -> concord_proto::types::GeneralState {
+        control.config_general(Default::default()).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_profile_fed_once_through_a_pipe_is_read_once() {
+        use concord_proto::types::TunnelMode;
+        let dir = tempfile::tempdir().unwrap();
+        let feed = dir.path().join("feed.yaml");
+        let made = std::process::Command::new("mkfifo").arg(&feed).status();
+        assert!(made.unwrap().success());
+        let writer = feed.clone();
+        std::thread::spawn(move || std::fs::write(writer, "mixed-port: 0\nmode: global\n"));
+        let control = standalone_control(dir.path()).await;
+        let options = run_options(dir.path(), Some("feed.yaml"));
+        let wait = std::time::Duration::from_secs(10);
+        let Ok(loaded) = tokio::time::timeout(wait, load(&control, &options, dir.path())).await
+        else {
+            std::thread::spawn(move || std::fs::write(feed, ""));
+            panic!("the pipe was opened a second time");
+        };
+        loaded.unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Global);
+        control.shutdown().await;
+    }
+
     #[tokio::test]
     async fn cli_watchdog_options_survive_sighup_and_controller_reload() {
         let dir = tempfile::tempdir().unwrap();
@@ -438,7 +509,7 @@ mod tests {
             ..Default::default()
         });
         load(&control, &options, dir.path()).await.unwrap();
-        control.engine_start(Empty {}).await.unwrap();
+        control.engine_start(Default::default()).await.unwrap();
 
         let cli_want = concord_engine::WatchdogConfig {
             enabled: true,

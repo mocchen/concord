@@ -39,15 +39,16 @@ fn manual_peer() -> (
 
 fn client(dial: QuicDialFn, mode: &str) -> Arc<XhttpClient> {
     let mut opts = xhttp_opts(mode);
-    opts.reuse = Some(XhttpReuse {
+    opts.side.reuse = Some(XhttpReuse {
         max_connections: "1".into(),
         ..Default::default()
     });
-    XhttpClient::new(
+    XhttpClient::with_windows(
         opts,
         XhttpDial::Quic(dial),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     )
     .unwrap()
 }
@@ -106,7 +107,7 @@ async fn xhttp_h3_abandoned_upload_resets_but_shutdown_finishes() {
                 .unwrap()
                 .unwrap();
             assert_eq!(result, if finish { None } else { Some(0x10c) }, "{mode}");
-            client.close();
+            client.reset_sessions();
             serve.abort();
             peer.abort();
         }
@@ -158,7 +159,7 @@ async fn xhttp_h3_goaway_retries_without_exposing_a_failed_dial() {
     .await
     .unwrap();
     assert!(lock(&old).as_ref().unwrap().close_reason().is_none());
-    client.close();
+    client.reset_sessions();
     serve.abort();
     peer.abort();
 }
@@ -190,7 +191,7 @@ async fn xhttp_h3_closed_driver_releases_guard_without_another_request() {
     .await
     .unwrap();
     drop(stream);
-    client.close();
+    client.reset_sessions();
     serve.await.unwrap();
     peer.abort();
 }
@@ -216,7 +217,7 @@ async fn xhttp_h3_peer_reset_preserves_connection_reset_kind() {
     assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     release_tx.send(()).unwrap();
     drop(stream);
-    client.close();
+    client.reset_sessions();
     serve.await.unwrap();
     peer.abort();
 }
@@ -246,7 +247,31 @@ async fn xhttp_h3_truncated_data_is_an_error_without_a_panic() {
     assert!(err.to_string().contains("H3_FRAME_ERROR"), "{err}");
     let _ = release_tx.send(());
     drop(stream);
-    client.close();
+    client.reset_sessions();
     serve.await.unwrap();
     peer.abort();
+}
+
+#[tokio::test]
+async fn xhttp_h3_reset_ends_a_dial_in_progress() {
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let dial: QuicDialFn = Arc::new(move || {
+        let first = started.send(()).is_ok();
+        Box::pin(async move {
+            if first {
+                std::future::pending::<()>().await;
+            }
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        })
+    });
+    let client = client(dial, "stream-one");
+    let dialing = tokio::spawn({
+        let client = client.clone();
+        async move { client.dial(&Default::default()).await.is_err() }
+    });
+    starts.recv().await.unwrap();
+    drop(starts);
+    client.reset_sessions();
+    let failed = tokio::time::timeout(Duration::from_secs(5), dialing).await;
+    assert!(failed.expect("the dial outlived the reset").unwrap());
 }

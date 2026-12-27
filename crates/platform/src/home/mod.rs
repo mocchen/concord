@@ -11,6 +11,8 @@ mod plain;
 mod reclaim;
 #[cfg(unix)]
 mod secure;
+#[cfg(all(windows, feature = "testing"))]
+mod testing;
 #[cfg(any(windows, test))]
 mod win_policy;
 #[cfg(windows)]
@@ -24,8 +26,6 @@ use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use concord_common::budget::read_to_vec_bounded;
 
 /// Identifies whether a caller-supplied file path crosses an embedded host boundary or comes
 /// from a standalone CLI / direct library call.
@@ -307,22 +307,8 @@ impl HomeDir {
     }
 
     #[cfg(windows)]
-    pub fn with_windows_guard(
-        root: impl Into<PathBuf>,
-        owner_sid: Option<&str>,
-    ) -> io::Result<Self> {
-        let guard = win_secure::Guard::for_testing(owner_sid)?;
-        Ok(Self::from_backend(root, |_| Backend::Windows(guard)))
-    }
-
-    #[cfg(windows)]
     pub fn unprivileged(root: impl Into<PathBuf>) -> Self {
         Self::from_backend(root, |_| Backend::Plain)
-    }
-
-    #[cfg(windows)]
-    pub fn current_windows_sid() -> io::Result<String> {
-        win_secure::Guard::current_process_sid()
     }
 
     pub fn root(&self) -> &Path {
@@ -422,18 +408,6 @@ impl HomeDir {
         }
     }
 
-    pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        match self.resolve(path)? {
-            Resolved::Plain(confined) => std::fs::remove_dir(confined),
-            #[cfg(unix)]
-            Resolved::Unix { base, names, .. } => secure::remove_dir(base, &names),
-            #[cfg(windows)]
-            Resolved::Windows { base, names, guard } => {
-                win_secure::remove_dir(&base, &names, guard)
-            }
-        }
-    }
-
     fn resolve(&self, path: impl AsRef<Path>) -> io::Result<Resolved<'_>> {
         self.resolve_relative(&self.confined_relative(path.as_ref())?)
     }
@@ -501,7 +475,7 @@ impl HomeDir {
             } if *elevated_uninit || Self::process_is_elevated() => Err(invalid(
                 "elevated process requires an initialized home directory",
             )),
-            _ => read_to_vec_bounded(File::open(path)?, limit),
+            _ => bounded::read_file(File::open(path)?, limit),
         }
     }
 
@@ -517,10 +491,8 @@ impl HomeDir {
     }
 
     /// Reads a caller-supplied file using this initialized embedded `HomeDir`.
-    pub fn read_caller(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.open_caller(path)?.read_to_end(&mut bytes)?;
-        Ok(bytes)
+    pub fn read_caller(&self, path: impl AsRef<Path>, limit: u64) -> io::Result<Vec<u8>> {
+        bounded::read_file(self.open_caller(path)?, limit)
     }
 
     pub fn open_read(&self, path: impl AsRef<Path>) -> io::Result<File> {
@@ -601,6 +573,15 @@ impl HomeDir {
         self.replace_with(path.as_ref(), true, |file| file.write_all(bytes))
     }
 
+    /// [`replace_private`](Self::replace_private) for content that is streamed.
+    pub fn replace_private_with(
+        &self,
+        path: impl AsRef<Path>,
+        fill: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<(), ReplaceError> {
+        self.replace_with(path.as_ref(), true, fill)
+    }
+
     pub(super) fn replace_with(
         &self,
         path: &Path,
@@ -672,6 +653,18 @@ impl HomeDir {
                 win_secure::create_temp_file(&base, &names, &temp, guard)
             }
         }
+    }
+
+    /// The file an unfinished atomic write named `temp` was going to be.
+    pub fn staged_for(temp: &str) -> Option<&str> {
+        let (rest, unique) = temp
+            .strip_prefix('.')?
+            .strip_suffix(".tmp")?
+            .rsplit_once('.')?;
+        let (file, pid) = rest.rsplit_once('.')?;
+        let digits =
+            |text: &str, radix: u32| !text.is_empty() && text.chars().all(|c| c.is_digit(radix));
+        (digits(pid, 10) && digits(unique, 16)).then_some(file)
     }
 
     fn temp_name(&self, name: &str) -> OsString {

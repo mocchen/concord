@@ -153,17 +153,6 @@
       }
     },
     {
-      "name": "config.read",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ConfigReadParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ConfigReadResult"
-      }
-    },
-    {
       "name": "profile.inspect",
       "kind": "unary",
       "exec": "concurrent",
@@ -172,39 +161,6 @@
       },
       "result": {
         "$ref": "#/$defs/ProfileInspect"
-      }
-    },
-    {
-      "name": "profile.outbounds",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ProfileParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ProfileOutbounds"
-      }
-    },
-    {
-      "name": "profile.build",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ProfileBuildParams"
-      },
-      "result": {
-        "$ref": "#/$defs/TextResult"
-      }
-    },
-    {
-      "name": "profile.clearEffect",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ClearEffectParams"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
       }
     },
     {
@@ -695,7 +651,7 @@
       "kind": "unary",
       "exec": "serial",
       "params": {
-        "$ref": "#/$defs/Empty"
+        "$ref": "#/$defs/EngineStartParams"
       },
       "result": {
         "$ref": "#/$defs/Empty"
@@ -1198,6 +1154,11 @@
         },
         "systemStack": {
           "type": "boolean"
+        },
+        "checksProfileSha256": {
+          "type": "boolean",
+          "description": "A `whole` apply holds the file to the `sha256` it gives. A core without this\nfield ignores the digest.",
+          "default": false
         }
       },
       "required": [
@@ -2038,60 +1999,158 @@
     "ConfigApplyParams": {
       "type": "object",
       "properties": {
-        "profile": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProfileRef"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Absent applies the `config.yaml` already in the home directory."
-        },
-        "overlay": {
-          "description": "The profile gives only `proxies`, `proxy-groups`, `sub-rules` and `rules`; every other\nkey, the listeners included, comes from here. Rules listed here go before the profile's."
-        },
-        "selection": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
-        },
-        "options": {
-          "$ref": "#/$defs/Options",
-          "default": {
-            "testUrl": "",
-            "skipCertVerify": false,
-            "delayTestTimeout": 0,
-            "mitmCapture": false
-          }
-        },
-        "host": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/HostSettings"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does."
-        }
-      }
-    },
-    "ProfileRef": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
+        "source": {
+          "$ref": "#/$defs/ApplySource",
+          "description": "Where the profile comes from, with what that source takes besides."
         }
       },
       "required": [
-        "path"
+        "source"
+      ]
+    },
+    "ApplySource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "whole": {
+              "description": "What an apply of a host's own profile takes besides the profile.",
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "selection": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {}
+                },
+                "options": {
+                  "$ref": "#/$defs/Options",
+                  "default": {
+                    "testUrl": "",
+                    "skipCertVerify": false,
+                    "delayTestTimeout": 0,
+                    "mitmCapture": false
+                  }
+                },
+                "host": {
+                  "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/HostSettings"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tailscaleInbound": {
+                  "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TailscaleInbound"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "whole"
+          ],
+          "additionalProperties": false,
+          "description": "A file that is the whole profile, inside the home directory for a core running elevated.\nOne that does not load leaves the built-in default, reported as rejected. With `sha256`,\nthe lowercase hex of the file's digest, a file that no longer has it answers `conflict`\n`profile_changed` and changes nothing."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "fallback": {
+              "description": "What an apply of a host's own profile takes besides the profile.",
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selection": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {}
+                },
+                "options": {
+                  "$ref": "#/$defs/Options",
+                  "default": {
+                    "testUrl": "",
+                    "skipCertVerify": false,
+                    "delayTestTimeout": 0,
+                    "mitmCapture": false
+                  }
+                },
+                "host": {
+                  "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/HostSettings"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tailscaleInbound": {
+                  "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TailscaleInbound"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "reason"
+              ]
+            }
+          },
+          "required": [
+            "fallback"
+          ],
+          "additionalProperties": false,
+          "description": "The built-in default, for a profile the host could not make; `reason` says why."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "replay": {
+              "$ref": "#/$defs/ReplaySource"
+            }
+          },
+          "required": [
+            "replay"
+          ],
+          "additionalProperties": false,
+          "description": "What the last apply saved in the home directory, as it was accepted."
+        }
       ],
-      "description": "A file inside the core's home directory."
+      "description": "Where `config.apply` takes its profile. Every source but `replay` takes an [`ApplySetup`]\nbeside its own fields; `replay` takes only what it names, as it applies what the last apply\nsaved."
     },
     "Options": {
       "type": "object",
@@ -2211,6 +2270,124 @@
       },
       "description": "Which browser origins may call the external controller. An absent field takes mihomo's\ndefault: every origin, and private-network preflights allowed. No origin refuses them all."
     },
+    "TailscaleInbound": {
+      "type": "object",
+      "properties": {
+        "tcp": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "default": []
+        },
+        "udp": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "default": []
+        }
+      },
+      "description": "Ports of the node's own tailnet addresses, each leading to the same port of loopback."
+    },
+    "ReplaySource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "platform": {
+          "$ref": "#/$defs/PlatformInput",
+          "default": {}
+        },
+        "legacy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LegacySetup"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "A replay: what the home's saved apply holds, with the platform's input at this start. A\nhome with no saved apply answers `conflict` `accepted_absent`, one whose saved apply cannot\nbe read `accepted_damaged`; in both, `legacy` with the home's `config.yaml` runs instead."
+    },
+    "PlatformInput": {
+      "type": "object",
+      "properties": {
+        "secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostCredential": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mitmTrustedCa": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "As `Options.mitmTrustedCa`."
+        },
+        "externalController": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Where the controller listens and which origins may call it, for a host that has\nsaved nothing yet and starts from its legacy setup; a saved apply keeps its own."
+        },
+        "externalControllerCors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControllerCorsPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "What a replay takes from the platform at this start. Nothing here is saved: an absent or\nempty value leaves the controller closed, the loopback credential cleared and no CA\ntrusted, whatever an earlier apply or replay gave."
+    },
+    "LegacySetup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "selection": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "options": {
+          "$ref": "#/$defs/Options",
+          "default": {
+            "testUrl": "",
+            "skipCertVerify": false,
+            "delayTestTimeout": 0,
+            "mitmCapture": false
+          }
+        },
+        "tailscaleInbound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TailscaleInbound"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "The parameters a host kept for `config.yaml` before applies were saved; a replay runs them\nwith that file only while the home holds no saved apply. Credentials are not among them: the\nreplay's `platform` gives those."
+    },
     "ConfigApplyResult": {
       "type": "object",
       "properties": {
@@ -2219,6 +2396,13 @@
           "items": {
             "$ref": "#/$defs/Warning"
           }
+        },
+        "digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The SHA-256 of the profile a host's apply saved."
         }
       },
       "required": [
@@ -2688,6 +2872,18 @@
         "profile"
       ]
     },
+    "ProfileRef": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "description": "A file inside the core's home directory."
+    },
     "ConfigValidateResult": {
       "type": "object",
       "properties": {
@@ -2809,44 +3005,6 @@
         }
       }
     },
-    "ConfigReadParams": {
-      "type": "object",
-      "properties": {
-        "profile": {
-          "$ref": "#/$defs/ProfileRef"
-        },
-        "output": {
-          "$ref": "#/$defs/Output",
-          "default": {
-            "inline": true
-          }
-        }
-      },
-      "required": [
-        "profile"
-      ]
-    },
-    "ConfigReadResult": {
-      "type": "object",
-      "properties": {
-        "config": true,
-        "file": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "size": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0,
-          "description": "Bytes written, for a file output."
-        }
-      }
-    },
     "ProfileParams": {
       "type": "object",
       "properties": {
@@ -2894,73 +3052,6 @@
         "proxies",
         "proxyGroups",
         "rules"
-      ]
-    },
-    "ProfileOutbounds": {
-      "type": "object",
-      "properties": {
-        "proxies": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/OutboundRef"
-          }
-        },
-        "proxyGroups": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/OutboundRef"
-          }
-        }
-      },
-      "required": [
-        "proxies",
-        "proxyGroups"
-      ]
-    },
-    "OutboundRef": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "type": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "type"
-      ]
-    },
-    "ProfileBuildParams": {
-      "type": "object",
-      "properties": {
-        "profile": {
-          "$ref": "#/$defs/ProfileRef"
-        },
-        "overlay": true,
-        "output": {
-          "$ref": "#/$defs/Output",
-          "default": {
-            "inline": true
-          }
-        }
-      },
-      "required": [
-        "profile",
-        "overlay"
-      ]
-    },
-    "ClearEffectParams": {
-      "type": "object",
-      "properties": {
-        "profileId": {
-          "type": "integer",
-          "format": "int64"
-        }
-      },
-      "required": [
-        "profileId"
       ]
     },
     "ProxyGroups": {
@@ -3082,7 +3173,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -3091,7 +3182,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -3100,7 +3191,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
@@ -3397,7 +3488,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -3406,7 +3497,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -3415,7 +3506,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "required": [
@@ -3812,6 +3903,11 @@
             "null"
           ],
           "description": "Empty compiles the file already stored under that name."
+        },
+        "refuseEmpty": {
+          "type": "boolean",
+          "description": "Refuses a stored file without rules, as a download always is: the host downloaded it.",
+          "default": false
         }
       },
       "required": [
@@ -3872,7 +3968,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -3881,7 +3977,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -3890,7 +3986,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
@@ -4021,7 +4117,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -4030,7 +4126,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -4039,7 +4135,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
@@ -4739,7 +4835,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -4748,7 +4844,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -4757,7 +4853,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
@@ -4792,7 +4888,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -4801,7 +4897,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -4810,7 +4906,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
@@ -4882,7 +4978,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -4891,7 +4987,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -4900,7 +4996,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
@@ -4949,7 +5045,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -4958,7 +5054,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -4967,7 +5063,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
@@ -5242,7 +5338,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -5251,7 +5347,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -5260,10 +5356,22 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "description": "Options every stream method accepts beside its own parameters."
+    },
+    "EngineStartParams": {
+      "type": "object",
+      "properties": {
+        "systemProxy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The `127.x.y.z:port`, port 0 excluded, an Android host gave the system as its VPN's\nHTTP proxy, which the engine listens on until it stops. Only apps the platform names\nan owner for are served there, without a login; rules see them on the mixed port."
+        }
+      }
     },
     "TunStartParams": {
       "type": "object",
@@ -5593,7 +5701,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4."
+          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
         },
         "maxBatchMs": {
           "type": [
@@ -5602,7 +5710,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "How long a batch may collect events. Default 16."
+          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
         },
         "maxBatchBytes": {
           "type": [
@@ -5611,7 +5719,7 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "Size at which a batch is sent at once. Default 51200."
+          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
         }
       },
       "required": [
@@ -5710,6 +5818,13 @@
           "format": "uint64",
           "minimum": 0,
           "description": "Milliseconds."
+        },
+        "reuse": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`route` of an earlier answer for this `proxy`. When that answer still stands,\nnothing is asked and the answer is `reused`."
         }
       },
       "required": [
@@ -5751,6 +5866,17 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "route": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Opaque, sent back as `reuse`. Absent where the core cannot tell later whether\nthe answer stands."
+        },
+        "reused": {
+          "type": "boolean",
+          "description": "The answer `reuse` came with stands at `epoch` and `version`; `body` is empty."
         }
       },
       "required": [
@@ -6245,7 +6371,7 @@
             "string",
             "null"
           ],
-          "description": "The expression as compiled, without the quotes around it."
+          "description": "The expression without the quotes around it, or the name of the file that holds it."
         }
       },
       "required": [
@@ -6517,6 +6643,11 @@
           "type": "string",
           "description": "The language requirement expressions read, as `zh-Hans`.",
           "default": ""
+        },
+        "systemVersion": {
+          "type": "string",
+          "description": "The system's version requirement expressions read, as\n`Version 17.4.1 (Build 21E236)`; empty when it is not known.",
+          "default": ""
         }
       },
       "required": [
@@ -6721,7 +6852,7 @@
           "required": [
             "reason"
           ],
-          "description": "`#!requirement` cannot be read."
+          "description": "`#!requirement` cannot be read, or turns on a value Concord does not know."
         }
       ]
     },
@@ -7248,7 +7379,7 @@
         {
           "type": "string",
           "const": "requirementUnreadable",
-          "description": "A line requirement that cannot be read."
+          "description": "A line requirement that cannot be read, or that turns on a value Concord does not know,\nwhich `detail` then names."
         },
         {
           "type": "string",

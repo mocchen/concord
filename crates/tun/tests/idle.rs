@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::BoxStream;
-use concord_tun::testing::fake_device;
-use concord_tun::{IpStack, NetStack, StackOptions};
+use concord_tun::StackOptions;
+use concord_tun::testing::{fake_device, run_stack};
 use support::{TcpPeer, channel_sink};
 use tokio_util::sync::CancellationToken;
 
@@ -31,14 +31,17 @@ async fn ten_thousand_idle_flows() {
     let (sink, mut tcp_rx, _udp_rx) = channel_sink();
     let stop = CancellationToken::new();
     let options = StackOptions {
-        max_tcp_flows: FLOWS + 10,
+        limits: concord_tun::StackLimits {
+            tcp_flows: std::num::NonZeroUsize::new(FLOWS + 10),
+            ..Default::default()
+        },
         ..StackOptions::new(concord_common::Tasks::current(
             Default::default(),
             Default::default(),
         ))
     };
     let stats = Arc::clone(&options.stats);
-    let task = tokio::spawn(NetStack::new(options).run(device, sink, stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink, stop.clone()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let before = rss_kib();
 

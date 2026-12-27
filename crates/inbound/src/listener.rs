@@ -1,10 +1,10 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use concord_common::serve::{OnUdp, Protocol, UdpEndpointService};
-use concord_common::{Address, Special};
+use concord_common::{Address, InboundKind, Special};
 
-use crate::ListenerKind;
+use crate::{ListenSpec, ListenerKind};
 
 /// What a listener is keyed by across reloads: the fixed ports by their kind, a profile's
 /// listeners by name, its tunnels by everything they are.
@@ -28,7 +28,24 @@ pub struct NamedListener {
     pub binds: Vec<SocketAddr>,
     pub routing_mark: u32,
     pub special: Option<Arc<Special>>,
+    /// The address a flow is shown to have come in on, when not the one its client connected to.
+    pub shown: Option<SocketAddr>,
     pub service: Service,
+}
+
+impl NamedListener {
+    pub fn system_proxy(addr: SocketAddr, mixed_port: u16) -> Self {
+        NamedListener {
+            id: ListenerId::Default("system-proxy"),
+            name: Arc::from(ListenerKind::Mixed.inbound_name()),
+            label: "System".to_owned(),
+            binds: vec![addr],
+            routing_mark: 0,
+            special: None,
+            shown: (mixed_port != 0).then(|| (Ipv4Addr::LOCALHOST, mixed_port).into()),
+            service: Service::Http(ProxyAuth::ByApp),
+        }
+    }
 }
 
 /// Who an HTTP or SOCKS listener asks for credentials.
@@ -39,6 +56,9 @@ pub enum ProxyAuth {
     Global,
     Open,
     Own(Vec<(String, String)>),
+    /// Nobody, but it serves only a client whose app the platform names: on Android, one inside
+    /// this VPN.
+    ByApp,
 }
 
 #[derive(Clone)]
@@ -66,6 +86,19 @@ pub enum Service {
         target: Address,
     },
     Protocol(Protocol),
+}
+
+/// The protocol a service speaks to its clients. A port that comes to speak another is a new
+/// endpoint: a client part way through one protocol's handshake is never let in by another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Speaks {
+    Http,
+    Socks,
+    Mixed,
+    Redir,
+    TProxy,
+    Tunnel,
+    Protocol(InboundKind),
 }
 
 /// The sockets a service needs; a change here or in the address rebinds the port.
@@ -96,13 +129,19 @@ pub(crate) enum Udp {
     Endpoint,
 }
 
-impl Sockets {
-    pub(crate) fn needs_transparent(self) -> bool {
-        matches!(self.tcp, Tcp::Redirect | Tcp::TProxy) || self.udp == Udp::Transparent
-    }
-}
-
 impl Service {
+    pub(crate) fn speaks(&self) -> Speaks {
+        match self {
+            Service::Http(_) => Speaks::Http,
+            Service::Socks { .. } => Speaks::Socks,
+            Service::Mixed { .. } => Speaks::Mixed,
+            Service::Redir { .. } => Speaks::Redir,
+            Service::TProxy { .. } => Speaks::TProxy,
+            Service::Tunnel { .. } => Speaks::Tunnel,
+            Service::Protocol(protocol) => Speaks::Protocol(protocol.kind),
+        }
+    }
+
     pub(crate) fn sockets(&self) -> Sockets {
         let (tcp, udp) = match self {
             Service::Http(_) | Service::Socks { .. } | Service::Mixed { .. } => {
@@ -153,6 +192,37 @@ impl Service {
             ListenerKind::TProxy => Service::TProxy { udp: true },
         }
     }
+}
+
+/// A port that a config's listeners bind, with what binds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldPort {
+    pub label: String,
+    pub port: u16,
+    pub tcp: bool,
+    pub udp: bool,
+}
+
+/// The ports `spec` and `named` bind by number. A port left to the system is not among them,
+/// nor the sockets a SOCKS association opens for itself.
+pub fn held_ports(spec: &ListenSpec, named: &[NamedListener]) -> Vec<HeldPort> {
+    let held = |label: &str, port: u16, service: &Service| {
+        let Sockets { tcp, udp } = service.sockets();
+        (port != 0).then(|| HeldPort {
+            label: label.to_owned(),
+            port,
+            tcp: tcp != Tcp::None,
+            udp: udp != Udp::None,
+        })
+    };
+    let global = ListenerKind::ALL
+        .into_iter()
+        .filter_map(|kind| held(kind.label(), spec.port(kind)?, &Service::global(kind)));
+    let named = named.iter().flat_map(|listener| {
+        let binds = listener.binds.iter();
+        binds.filter_map(move |addr| held(&listener.label, addr.port(), &listener.service))
+    });
+    global.chain(named).collect()
 }
 
 fn stream(on: bool) -> Tcp {

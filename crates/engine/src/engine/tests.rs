@@ -1,15 +1,21 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use concord_common::{CoreEvent, CoreOptions, ResourcePhase};
 use concord_platform::NativePlatform;
+use concord_rules::{Behavior, Format};
 use concord_test_support::port_to_bind_later;
+use concord_tun::testing::{Gate, Op, Recorder, start_fake};
+use concord_tun::{Prefix, Starting, TunOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
+use super::source::Requested;
 use super::*;
+use crate::ProviderHolds;
 
 struct NoEvents;
 
@@ -22,13 +28,38 @@ impl EventSink for NoEvents {
 }
 
 impl Engine {
-    pub(crate) async fn lock_state_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<Applied>> {
-        self.state.lock().await
+    pub(crate) async fn lock_state_for_test(&self) -> tokio::sync::MutexGuard<'_, Exclusive> {
+        self.config.turn.lock().await
     }
 
-    pub(crate) async fn lock_tun_for_test(&self) -> tokio::sync::MutexGuard<'_, TunSlot> {
-        self.tun.lock().await
+    pub(crate) async fn hold_tun_close(&self) -> Arc<Gate> {
+        let (starting, gate) = gated(Op::Delete, 1);
+        self.config
+            .turn
+            .lock()
+            .await
+            .tun
+            .admit(starting)
+            .await
+            .unwrap();
+        gate
     }
+}
+
+pub(super) const MOVED_TUN: &str = "tun:\n  mtu: 1400\n";
+
+pub(super) fn gated(op: Op, at: usize) -> (Starting, Arc<Gate>) {
+    let gate = Gate::new(op, at);
+    let recorder = Recorder {
+        gate: Some(Arc::clone(&gate)),
+        ..Recorder::default()
+    };
+    let options = TunOptions {
+        auto_route: true,
+        inet4_address: vec![Prefix::parse("198.18.0.1/30").unwrap()],
+        ..TunOptions::default()
+    };
+    (start_fake(&options, recorder).unwrap(), gate)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -36,7 +67,7 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -51,7 +82,7 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
         );
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
         engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: crate::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
@@ -75,26 +106,90 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
     engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosts_memory_budget_stands_over_the_profiles_and_under_the_hosts_options() {
+    let (engine, _port, _home) = running_as(
+        Engine::new(EngineConfig {
+            host: crate::HostProfile::ios(),
+            ..quiet_config()
+        }),
+        "memory-limit: 536870912\nmemory-safety-margin: 1048576\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .await;
+    let state = engine.lock_state_for_test().await;
+    let applied = state.applied.as_ref().unwrap();
+    let started = engine
+        .memory
+        .wanted(true, &engine.env.options.current.load(), &applied.general)
+        .unwrap();
+    assert!(started.enabled);
+    assert_eq!(
+        (started.memory_limit, started.safety_margin),
+        (44 << 20, 6 << 20)
+    );
+    let patched = engine
+        .memory
+        .wanted(
+            true,
+            &CoreOptions {
+                memory_limit: Some(30 << 20),
+                ..Default::default()
+            },
+            &applied.general,
+        )
+        .unwrap();
+    assert_eq!(patched.memory_limit, 30 << 20);
+    assert_eq!(patched.safety_margin, 6 << 20);
+    drop(state);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_host_runs_an_enabled_section_and_says_so() {
+    for (host, lowered) in [
+        (crate::HostProfile::native(), 0),
+        (crate::HostProfile::ios(), 1),
+    ] {
+        let own = host.resources.clone();
+        let engine = Engine::new(EngineConfig {
+            host,
+            ..quiet_config()
+        });
+        let (engine, _port, _home) =
+            running_as(engine, "mitm:\n  enable: true\nrules:\n  - MATCH,DIRECT\n").await;
+        assert!(engine.capabilities().features.mitm);
+        let mitm = engine.mitm.current_mitm().unwrap();
+        let budgets = mitm.memory_usage(true).unwrap().budgets.unwrap();
+        let held = (budgets.body_bytes.1, budgets.quick_js_slots.1) == (2 << 20, 1);
+        assert_eq!(held, lowered == 1, "{budgets:?}");
+        assert_eq!(engine.load_context().mitm, own.mitm);
+        let section = serde_json::json!({"limits": {"max-body-size": 8 << 20}});
+        let issues = engine.mitm.validate(section).unwrap().issues;
+        assert_eq!(issues.get("limits").map_or(0, Vec::len), lowered);
+        engine.shutdown().await;
+    }
+}
+
 #[tokio::test]
-async fn a_panicked_holder_of_the_answer_token_still_lets_first_loads_wait() {
-    let engine = Engine::new(EngineConfig {
-        sink: Arc::new(NoEvents),
-        android: false,
-        platform: Arc::new(NativePlatform::new()),
-    });
-    concord_test_support::poison(&engine.answered);
-    let answering = engine.hold_first_loads();
-    let held = lock(&engine.answered).clone();
-    assert!(!held.is_cancelled(), "the next apply's first loads wait");
-    drop(answering);
-    assert!(held.is_cancelled());
+async fn the_loopback_guard_is_on_where_the_host_profile_says() {
+    for loopback_guard in [true, false] {
+        let engine = Engine::new(EngineConfig {
+            host: crate::HostProfile {
+                loopback_guard,
+                ..crate::HostProfile::native()
+            },
+            ..quiet_config()
+        });
+        assert_eq!(engine.env.loopback.is_some(), loopback_guard);
+        engine.shutdown().await;
+    }
 }
 
 #[tokio::test]
 async fn a_system_dns_update_sent_before_shutdown_has_landed_when_it_returns() {
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     engine.update_system_dns("192.0.2.1:53".to_string());
@@ -102,6 +197,25 @@ async fn a_system_dns_update_sent_before_shutdown_has_landed_when_it_returns() {
     assert_eq!(
         lock(&engine.runtime_settings).system_dns,
         Some(vec!["192.0.2.1:53".parse().unwrap()])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn of_two_system_dns_updates_the_later_stays_whichever_task_runs_first() {
+    let engine = bare_engine();
+    // Spawned from the only worker, the second update's task takes its LIFO slot and runs first.
+    let updates = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine.update_system_dns("192.0.2.1:53".to_string());
+            engine.update_system_dns("192.0.2.2:53".to_string());
+        }
+    });
+    updates.await.unwrap();
+    engine.shutdown().await;
+    assert_eq!(
+        lock(&engine.runtime_settings).system_dns,
+        Some(vec!["192.0.2.2:53".parse().unwrap()])
     );
 }
 
@@ -116,7 +230,7 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let config = format!(
@@ -131,9 +245,9 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
         options: CoreOptions::default(),
     };
     engine.init_async(home_dir, 0).await.unwrap();
-    engine.setup(request()).await.unwrap();
+    engine.host_setup(request()).await.unwrap();
     engine.start_listeners().await;
-    assert!(engine.faults.list().is_empty());
+    assert!(engine.status.services.list().is_empty());
 
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_query =
@@ -171,9 +285,9 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
     );
     drop((rebound_udp, rebound_tcp));
     engine.init_async(home_dir, 0).await.unwrap();
-    engine.setup(request()).await.unwrap();
+    engine.host_setup(request()).await.unwrap();
     engine.start_listeners().await;
-    assert!(engine.faults.list().is_empty());
+    assert!(engine.status.services.list().is_empty());
     assert_eq!(
         UdpSocket::bind(address).await.unwrap_err().kind(),
         std::io::ErrorKind::AddrInUse
@@ -204,7 +318,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
     let phases = Arc::new(GeoPhases::default());
     let engine = Engine::new(EngineConfig {
         sink: phases.clone(),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let home_dir = home.path().to_str().unwrap();
@@ -213,7 +327,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
         format!("geox-url:\n  asn: http://127.0.0.1:{port}/asn\nrules:\n  - MATCH,DIRECT\n");
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: crate::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -243,7 +357,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
 pub(super) fn quiet_config() -> EngineConfig {
     EngineConfig {
         sink: Arc::new(NoEvents),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     }
 }
@@ -255,10 +369,10 @@ pub(super) fn bare_engine() -> Arc<Engine> {
 #[tokio::test]
 async fn shutdown_stops_the_proxy_tasks_and_waits_for_their_teardown() {
     let engine = bare_engine();
-    let tasks = engine.shared.proxy_tasks.tasks();
+    let tasks = engine.env.proxy_tasks.tasks();
     let torn_down = Arc::new(AtomicBool::new(false));
     tasks.spawn(std::future::pending());
-    tasks.spawn_detached(std::future::pending());
+    tasks.spawn(std::future::pending());
     tasks.spawn_to_end({
         let (tasks, torn_down) = (tasks.clone(), torn_down.clone());
         async move {
@@ -270,7 +384,7 @@ async fn shutdown_stops_the_proxy_tasks_and_waits_for_their_teardown() {
     engine.shutdown().await;
     assert!(torn_down.load(Ordering::SeqCst));
     assert!(engine.tasks.is_empty());
-    let next = engine.shared.proxy_tasks.tasks();
+    let next = engine.env.proxy_tasks.tasks();
     let (ran, done) = tokio::sync::oneshot::channel();
     next.spawn(async move {
         let _ = ran.send(());
@@ -285,7 +399,7 @@ async fn shutdown_stops_the_proxy_tasks_and_waits_for_their_teardown() {
 async fn shutdown_returns_at_its_bound_when_a_task_never_ends() {
     let engine = bare_engine();
     engine
-        .shared
+        .env
         .proxy_tasks
         .tasks()
         .spawn_to_end(std::future::pending());
@@ -309,7 +423,16 @@ async fn configured_follows_applied_through_home_switch_and_teardown() {
         .init_async(new_home.path().to_str().unwrap(), 1)
         .await
         .unwrap();
-    let applied_stop = engine.state.lock().await.as_ref().unwrap().stop.clone();
+    let applied_stop = engine
+        .config
+        .turn
+        .lock()
+        .await
+        .applied
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
     assert!(
         engine.is_configured(),
         "switching home preserves the applied config"
@@ -335,7 +458,10 @@ async fn configured_follows_applied_through_home_switch_and_teardown() {
         !configured_during_teardown,
         "the retired config is no longer in force"
     );
-    assert_eq!(engine.is_configured(), engine.state.lock().await.is_some());
+    assert_eq!(
+        engine.is_configured(),
+        engine.config.turn.lock().await.applied.is_some()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -404,7 +530,7 @@ pub(super) async fn running_as(
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     (engine, port, home)
 }
@@ -416,9 +542,13 @@ async fn staged(
     source: ProfileSource,
 ) -> Option<concord_config::Profile> {
     let ticket = engine.life_ticket().unwrap();
-    let (source, _) = engine.read_source(ticket, source).await.unwrap();
-    match apply::read_profile(&engine.shared, home, source).await {
-        Ok(Ok((profile, _))) => Some(profile),
+    let Ok((Requested::Profile(candidate::Input::Profile(source)), _)) =
+        engine.read_source(ticket, source).await
+    else {
+        return None;
+    };
+    match apply::read_profile(&engine.env, home, *source, false).await {
+        Ok(Ok(apply::Read { profile, .. })) => Some(profile),
         _ => None,
     }
 }
@@ -443,7 +573,7 @@ async fn a_core_that_owns_its_profile_keeps_running_the_one_a_rejected_profile_w
     let working = std::fs::read(home.path().join("config.yaml")).unwrap();
 
     let rejected = engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: ProfileSource::Text(UNBUILDABLE.into()),
             ..setup_request()
         })
@@ -476,7 +606,7 @@ async fn a_profile_that_fails_to_build_is_not_saved_as_the_working_one() {
     let working = std::fs::read(home.path().join("config.yaml")).unwrap();
 
     let rejected = engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: ProfileSource::Text(UNBUILDABLE.into()),
             ..setup_request()
         })
@@ -485,7 +615,10 @@ async fn a_profile_that_fails_to_build_is_not_saved_as_the_working_one() {
         matches!(rejected, Err(Failure::ConfigRejected { .. })),
         "{rejected:?}"
     );
-    assert!(engine.is_configured(), "a host gets the built-in default");
+    assert!(
+        engine.general().await.unwrap().fell_back,
+        "a host gets the built-in default"
+    );
     assert_eq!(
         std::fs::read(home.path().join("config.yaml")).unwrap(),
         working,
@@ -500,10 +633,10 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
         "global-ua: in-force\ngeox-url:\n  mmdb: http://a.test/country.mmdb\nrules:\n  - MATCH,DIRECT\n",
     )
     .await;
-    let identity = engine.shared.fetcher.identity.load_full();
-    let urls = engine.shared.geo.urls.load_full();
+    let identity = engine.resources.fetcher().identity.load_full();
+    let urls = engine.resources.geo().urls.load_full();
     assert_eq!(identity.user_agent, "in-force");
-    assert_eq!(urls.mmdb, "http://a.test/country.mmdb");
+    assert_eq!(urls.mmdb_url, "http://a.test/country.mmdb");
     std::fs::write(
         home.path().join("config.yaml"),
         "global-ua: rejected\ngeox-url:\n  mmdb: http://127.0.0.1:1/country.mmdb\n\
@@ -516,7 +649,8 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
         .await
         .unwrap();
     let built = apply::build(
-        &engine.shared,
+        &engine.env,
+        &engine.resources,
         None,
         &home_dir,
         profile,
@@ -526,17 +660,30 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
     .await;
     assert!(built.is_err(), "the country database cannot be downloaded");
     assert!(Arc::ptr_eq(
-        &engine.shared.fetcher.identity.load_full(),
+        &engine.resources.fetcher().identity.load_full(),
         &identity
     ));
-    assert!(Arc::ptr_eq(&engine.shared.geo.urls.load_full(), &urls));
+    assert!(Arc::ptr_eq(&engine.resources.geo().urls.load_full(), &urls));
     engine.shutdown().await;
 }
 
 /// Sends a SOCKS5 request for `target` with `command` (1 connect, 3 UDP associate) and returns
 /// the stream with the address the reply binds.
-#[expect(clippy::disallowed_methods, reason = "a client outside the core")]
 pub(super) async fn socks(port: u16, command: u8, target: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut client = socks_request(port, command, target).await;
+    let mut reply = [0; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0);
+    let bound = SocketAddr::from((
+        [reply[4], reply[5], reply[6], reply[7]],
+        u16::from_be_bytes([reply[8], reply[9]]),
+    ));
+    (client, bound)
+}
+
+/// A client that has sent its SOCKS5 request; a CONNECT hears back once its dial is done.
+#[expect(clippy::disallowed_methods, reason = "a client outside the core")]
+async fn socks_request(port: u16, command: u8, target: SocketAddr) -> TcpStream {
     let SocketAddr::V4(v4) = target else {
         panic!("IPv4 expected")
     };
@@ -548,14 +695,7 @@ pub(super) async fn socks(port: u16, command: u8, target: SocketAddr) -> (TcpStr
     request.extend_from_slice(&v4.ip().octets());
     request.extend_from_slice(&v4.port().to_be_bytes());
     client.write_all(&request).await.unwrap();
-    let mut reply = [0; 10];
-    client.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply[1], 0);
-    let bound = SocketAddr::from((
-        [reply[4], reply[5], reply[6], reply[7]],
-        u16::from_be_bytes([reply[8], reply[9]]),
-    ));
-    (client, bound)
+    client
 }
 
 /// An engine routing everything to a SOCKS5 node that takes each connection and never answers,
@@ -599,11 +739,17 @@ async fn shuts_down_promptly(engine: &Arc<Engine>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_a_tcp_flow_still_dialing_its_node() {
     let (engine, port, mut dials, _home) = dialing_a_silent_node().await;
-    let _client = socks(port, 1, SocketAddr::from(([192, 0, 2, 1], 80))).await;
+    let mut client = socks_request(port, 1, SocketAddr::from(([192, 0, 2, 1], 80))).await;
     tokio::time::timeout(Duration::from_secs(5), dials.recv())
         .await
         .unwrap();
     shuts_down_promptly(&engine).await;
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut rest)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "a flow ended unanswered left {rest:?}: {read:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -654,7 +800,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -667,7 +813,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
     };
     write_cfg(0);
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: crate::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -690,7 +836,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
         for round in 1..=8 {
             write_cfg(round);
             engine
-                .setup(SetupRequest {
+                .host_setup(SetupRequest {
                     source: crate::ProfileSource::Working,
                     selected: BTreeMap::new(),
                     options: CoreOptions::default(),
@@ -790,22 +936,23 @@ fn fake_ip_resolver(engine: &Engine, ipv6: bool) -> Arc<concord_dns::Resolver> {
         &Default::default(),
     )
     .unwrap();
-    let upstreams = engine.shared.tunnel.dns_upstreams();
+    let upstreams = engine.env.tunnel.dns_upstreams();
     Resolver::new(
         &profile.dns,
         &profile.hosts,
         ResolverDeps {
-            sockets: engine.shared.sockets.clone(),
+            sockets: engine.env.sockets.clone(),
             trust: concord_tls::TrustStore::new(&[], Vec::new()),
-            events: engine.shared.events.clone(),
-            platform: engine.shared.platform.clone(),
+            events: engine.env.events.clone(),
+            platform: engine.env.platform.clone(),
             rules: Arc::new(NoRules),
             dialer: upstreams.general(),
             sock_opts: Default::default(),
             ipv6,
             store_fake_ip: true,
-            tasks: engine.shared.proxy_tasks.tasks(),
-            scripts: engine.shared.scripts.clone(),
+            cache_entries: None,
+            tasks: engine.env.proxy_tasks.tasks(),
+            scripts: engine.env.scripts.clone(),
             mesh: None,
             own_dialer: upstreams.own(),
         },
@@ -850,7 +997,7 @@ async fn a_restore_saves_what_is_pending_into_the_home_it_came_from() {
     let pending = allocate_in_each_pool(&saving, "pending.test");
     fake_ip_store::start(
         store.clone(),
-        &engine.shared.proxy_tasks.tasks(),
+        &engine.env.proxy_tasks.tasks(),
         from.clone(),
         saving,
         stop.clone(),
@@ -878,7 +1025,7 @@ async fn a_restore_reads_only_the_pools_it_is_handed_after_the_saver_wrote_them(
     let stop = tokio_util::sync::CancellationToken::new();
     let saving = fake_ip_resolver(&engine, true);
     let pending = allocate_in_each_pool(&saving, "pending.test");
-    let tasks = engine.shared.proxy_tasks.tasks();
+    let tasks = engine.env.proxy_tasks.tasks();
     fake_ip_store::start(store.clone(), &tasks, home.clone(), saving, stop.clone());
     tokio::task::yield_now().await;
 
@@ -900,7 +1047,7 @@ async fn a_saver_retired_has_made_its_last_write_before_the_next_one_starts() {
     let store = Arc::new(FakeIpStore::default());
     let start = |dns| {
         let stop = tokio_util::sync::CancellationToken::new();
-        let tasks = engine.shared.proxy_tasks.tasks();
+        let tasks = engine.env.proxy_tasks.tasks();
         let (store, home) = (store.clone(), home.clone());
         fake_ip_store::start(store, &tasks, home, dns, stop.clone());
         stop
@@ -962,7 +1109,7 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
 
     let unpriv_engine = Engine::new(EngineConfig {
         sink: Arc::new(concord_common::NullSink),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     unpriv_engine
@@ -970,13 +1117,18 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
         .await
         .unwrap();
     assert!(
-        unpriv_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_ok(),
+        unpriv_engine
+            .resources
+            .geo()
+            .store
+            .ensure(GeoFile::Mmdb)
+            .is_ok(),
         "unprivileged mode must allow symlinked Country.mmdb"
     );
     assert!(
         unpriv_engine
-            .shared
-            .geo
+            .resources
+            .geo()
             .store
             .site_slot("cn")
             .unwrap()
@@ -1000,7 +1152,7 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
     let meta = std::fs::metadata(elev_dir.path()).unwrap();
     let elev_engine = Engine::new(EngineConfig {
         sink: Arc::new(concord_common::NullSink),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     elev_engine
@@ -1026,11 +1178,16 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
     )
     .unwrap();
     assert!(
-        elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_err(),
+        elev_engine
+            .resources
+            .geo()
+            .store
+            .ensure(GeoFile::Mmdb)
+            .is_err(),
         "elevated GeoStore must reject hard-linked Country.mmdb"
     );
     assert!(
-        elev_engine.shared.geo.store.site_slot("cn").is_err(),
+        elev_engine.resources.geo().store.site_slot("cn").is_err(),
         "elevated GeoStore must reject hard-linked GeoSite.dat"
     );
     assert!(
@@ -1056,8 +1213,15 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
         elev_dir.path().join("GeoSite.dat"),
     )
     .unwrap();
-    assert!(elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_err());
-    assert!(elev_engine.shared.geo.store.site_slot("cn").is_err());
+    assert!(
+        elev_engine
+            .resources
+            .geo()
+            .store
+            .ensure(GeoFile::Mmdb)
+            .is_err()
+    );
+    assert!(elev_engine.resources.geo().store.site_slot("cn").is_err());
     assert!(
         file_digest(
             &elev_home,
@@ -1072,11 +1236,18 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
     std::fs::remove_file(elev_dir.path().join("GeoSite.dat")).unwrap();
     std::fs::write(elev_dir.path().join("Country.mmdb"), &mmdb).unwrap();
     std::fs::write(elev_dir.path().join("GeoSite.dat"), &geosite).unwrap();
-    assert!(elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_ok());
     assert!(
         elev_engine
-            .shared
-            .geo
+            .resources
+            .geo()
+            .store
+            .ensure(GeoFile::Mmdb)
+            .is_ok()
+    );
+    assert!(
+        elev_engine
+            .resources
+            .geo()
             .store
             .site_slot("cn")
             .unwrap()
@@ -1109,7 +1280,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     let meta = std::fs::metadata(dir.path()).unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(concord_common::NullSink),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     engine
@@ -1133,9 +1304,9 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         staged(
             &engine,
             &home,
-            ProfileSource::Merged {
+            ProfileSource::Whole {
+                sha256: None,
                 path: ext_cfg.to_string_lossy().into_owned(),
-                overlay: "{}".into()
             }
         )
         .await
@@ -1146,13 +1317,13 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         staged(
             &engine,
             &home,
-            ProfileSource::Merged {
+            ProfileSource::Whole {
+                sha256: None,
                 path: dir
                     .path()
                     .join("config.yaml")
                     .to_string_lossy()
                     .into_owned(),
-                overlay: "{}".into()
             }
         )
         .await
@@ -1166,7 +1337,9 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         "an apply must refuse a hard-linked config.yaml when elevated"
     );
 
-    // 2. proxy.definition rejects hard-linked config.yaml and reads single-link config.yaml.
+    // 2. proxy.definition rejects hard-linked config.yaml and reads single-link config.yaml; only
+    // a core that owns its profile reads one there.
+    engine.set_profile_controller(true);
     assert!(
         engine.proxy_definition("p1".into()).await.is_err(),
         "proxy_definition must reject hard-linked config.yaml when elevated"
@@ -1180,6 +1353,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
             .unwrap()
             .is_some()
     );
+    engine.set_profile_controller(false);
 
     // 3. apply::module_texts rejects hard-linked module file.
     let mitm_dir = dir.path().join("mitm");
@@ -1205,9 +1379,11 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         profile.modules
     );
 
-    // 4. ModuleResources::open ignores hard-linked module-resources.json and reads single-link.
+    // 4. Reading the module index ignores a hard-linked module-resources.json and takes a single-link one.
     {
         use crate::engine::mitm::ModuleResources;
+        let sink = Arc::new(concord_common::NullSink);
+        let ordered = events::OrderedEvents::new(sink, engine.own.clone());
         let store_dir = tempfile::tempdir().unwrap();
         let store_meta = std::fs::metadata(store_dir.path()).unwrap();
         let store_home = Arc::new(HomeDir::with_owner(
@@ -1229,28 +1405,26 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         std::fs::hard_link(store_dir.path().join("orig_index.json"), &index_file).unwrap();
         let hard_store = ModuleResources::open(super::mitm::StoreHandles {
             home: store_home.clone(),
-            fetcher: engine.shared.fetcher.clone(),
-            events: engine.ordered_events.clone(),
+            fetcher: engine.resources.fetcher().clone(),
+            events: ordered.clone(),
             table: engine.table.clone(),
-            io_tasks: engine.shared.proxy_tasks.tasks(),
+            io_tasks: engine.env.proxy_tasks.tasks(),
             gate: Arc::default(),
         });
         assert_eq!(
             hard_store.stored("https://a.test/x"),
             None,
-            "ModuleResources::open must reject hard-linked module-resources.json when elevated"
+            "a hard-linked module-resources.json must not be read when elevated"
         );
         drop(hard_store);
         std::fs::remove_file(&index_file).unwrap();
         std::fs::write(&index_file, &index_body).unwrap();
-        // The open that could not read the index swept the file it named.
-        std::fs::write(managed.join(&name), b"x-body").unwrap();
         let ok_store = ModuleResources::open(super::mitm::StoreHandles {
             home: store_home,
-            fetcher: engine.shared.fetcher.clone(),
-            events: engine.ordered_events.clone(),
+            fetcher: engine.resources.fetcher().clone(),
+            events: ordered.clone(),
             table: engine.table.clone(),
-            io_tasks: engine.shared.proxy_tasks.tasks(),
+            io_tasks: engine.env.proxy_tasks.tasks(),
             gate: Arc::default(),
         });
         let expected = format!("managed/{name}");
@@ -1273,10 +1447,13 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     .unwrap();
     std::fs::write(rules_dir.join("ok.yaml"), rule_body).unwrap();
     assert!(
-        engine.compile_rule_set("hard.yaml", "").await.is_err(),
+        engine
+            .compile_rule_set("hard.yaml", "", false)
+            .await
+            .is_err(),
         "compile_rule_set must reject hard link when elevated"
     );
-    assert!(engine.compile_rule_set("ok.yaml", "").await.is_ok());
+    assert!(engine.compile_rule_set("ok.yaml", "", false).await.is_ok());
 
     // 6. RuleProviders initial/pull reject hard-linked file and post-init symlink-parent swap.
     let rp_sub = dir.path().join("rp/sub");
@@ -1299,11 +1476,11 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         RuleProviders::new(
             vec![def.clone()],
             &rp_store,
-            &engine.shared.geo,
+            engine.resources.geo(),
             home.clone(),
-            engine.shared.fetcher.clone(),
+            engine.resources.fetcher().clone(),
             Arc::new(concord_common::NullSink),
-            engine.shared.route.clone(),
+            engine.env.route.clone(),
         )
         .unwrap()
     };
@@ -1479,7 +1656,7 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
         running(&yaml_with_cert(&pem1, "rules:\n  - MATCH,DIRECT\n")).await;
     // The engine reads the OS roots once, at its first handshake. With every engine of a full run
     // reading them at once that took over 5 s, which the GETs' budget is not meant to measure.
-    let trust = engine.shared.trust.for_custom(Vec::new());
+    let trust = engine.env.trust.for_custom(Vec::new());
     tokio::task::spawn_blocking(move || trust.anchors().len())
         .await
         .unwrap();
@@ -1510,7 +1687,8 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
         .await
         .unwrap();
     let built = apply::build(
-        &engine.shared,
+        &engine.env,
+        &engine.resources,
         None,
         &home_dir,
         profile,
@@ -1539,7 +1717,7 @@ async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate
         &format!("mixed-port: {proxy_port}\nrules:\n  - MATCH,DIRECT\n"),
     );
     std::fs::write(home.path().join("config.yaml"), gen2_yaml).unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let ok2 = proxy_https_get("second install, CA 2", proxy_port, p2, &seen2).await;
     assert!(
         ok2.contains("200 OK") && ok2.ends_with("from-ca2"),
@@ -1567,7 +1745,7 @@ async fn an_empty_profile_file_changes_nothing() {
         .await
         .unwrap();
     let refused = engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: ProfileSource::File(file),
             ..setup_request()
         })
@@ -1593,7 +1771,7 @@ async fn a_profile_read_before_the_home_switched_is_refused() {
         .unwrap();
 
     let refused = engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: ProfileSource::File(file),
             ..setup_request()
         })
@@ -1633,7 +1811,7 @@ fn fake_host_of(runtime: &concord_tunnel::Runtime, ip: std::net::IpAddr) -> Opti
 async fn a_fake_ip_the_replaced_resolver_hands_out_is_not_given_to_another_name() {
     let (engine, _, _home) = running(STORED_FAKE_IP).await;
     let old = engine.runtime().unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let new = engine.runtime().unwrap();
 
     let late = fake_ip_of(&old, "late.example");
@@ -1653,7 +1831,7 @@ async fn a_home_left_and_taken_again_before_an_apply_keeps_its_pool() {
         let path = dir.path().to_str().unwrap();
         engine.init_async(path, 0).await.unwrap();
     }
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let new = engine.runtime().unwrap();
 
     let late = fake_ip_of(&old, "late.example");
@@ -1684,14 +1862,14 @@ async fn the_fake_ips_carried_into_another_home_are_written_there_whole() {
     .unwrap();
     let other_path = other.path().to_str().unwrap().to_string();
     engine.init_async(&other_path, 0).await.unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     written(home.path().join("fake-ip.cache")).await;
     engine.shutdown().await;
     written(other.path().join("fake-ip.cache")).await;
 
     let restarted = bare_engine();
     restarted.init_async(&other_path, 0).await.unwrap();
-    restarted.setup(setup_request()).await.unwrap();
+    restarted.host_setup(setup_request()).await.unwrap();
 
     let found = fake_host_of(&restarted.runtime().unwrap(), carried);
     assert_eq!(found.as_deref(), Some("carried.example"));
@@ -1709,7 +1887,7 @@ rules:
 
 async fn reapply(engine: &Arc<Engine>, home: &std::path::Path, config: &str) {
     std::fs::write(home.join("config.yaml"), config).unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2031,18 +2209,15 @@ async fn until_listener_picks(port: u16, method: u8) {
         .unwrap_or_else(|_| panic!("the listener never picked method {method}"));
 }
 
-/// Applies `config` while the TUN slot is held. The listeners are handed over before
-/// `reconcile_tun` waits on that slot, and the commit's disk work comes after it, so until the
-/// slot is let go a listener can have switched while nothing has been written.
-async fn reapply_held_at_tun<'a>(
-    engine: &'a Arc<Engine>,
+/// The listeners are handed over before `reconcile_tun` closes the held device, and the commit's
+/// disk work comes after: a listener can have switched while nothing has been written.
+async fn reapply_held_at_tun(
+    engine: &Arc<Engine>,
     home: &std::path::Path,
     config: String,
-) -> (
-    tokio::sync::MutexGuard<'a, super::tun::TunSlot>,
-    tokio::task::JoinHandle<()>,
-) {
-    let held = engine.tun.lock().await;
+) -> (Arc<Gate>, tokio::task::JoinHandle<()>) {
+    let held = engine.hold_tun_close().await;
+    let config = format!("{MOVED_TUN}{config}");
     let reapplying = tokio::spawn({
         let engine = engine.clone();
         let home = home.to_path_buf();
@@ -2094,7 +2269,7 @@ async fn a_listener_takes_a_tightened_login_before_the_mitm_index_is_written() {
         before,
         "the index was written before the listener took the login"
     );
-    drop(held);
+    held.release.notify_one();
     tokio::time::timeout(Duration::from_secs(20), reapplying)
         .await
         .unwrap()
@@ -2133,7 +2308,7 @@ async fn a_selection_change_of_a_config_taken_over_is_not_reported_after_the_one
     let picks = Arc::new(Picks::default());
     let engine = Engine::new(EngineConfig {
         sink: picks.clone(),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let groups = "proxy-groups:\n  - {name: G, type: select, proxies: [DIRECT, REJECT]}\n";
@@ -2156,9 +2331,8 @@ async fn a_selection_change_of_a_config_taken_over_is_not_reported_after_the_one
         let task = tokio::spawn(super::proxies::report_selection_changes(
             store,
             outbounds.clone(),
-            engine.shared.tunnel.clone(),
-            engine.intent.clone(),
-            engine.ordered_events.clone(),
+            engine.env.tunnel.clone(),
+            engine.config.changes.clone(),
             stop.clone(),
         ));
         (task, stop)
@@ -2224,7 +2398,7 @@ async fn a_listener_takes_the_new_config_before_the_old_saver_has_written() {
         before,
         "the old saver wrote before the listener dropped the login"
     );
-    drop(held);
+    held.release.notify_one();
     tokio::time::timeout(Duration::from_secs(20), reapplying)
         .await
         .unwrap()
@@ -2245,13 +2419,13 @@ async fn a_host_apply_still_reading_its_file_holds_up_no_shutdown() {
     assert!(made.success());
     let apply = tokio::spawn({
         let engine = engine.clone();
-        let source = ProfileSource::Merged {
+        let source = ProfileSource::Whole {
+            sha256: None,
             path: fifo.to_str().unwrap().to_string(),
-            overlay: "{}".into(),
         };
         async move {
             engine
-                .setup(SetupRequest {
+                .host_setup(SetupRequest {
                     source,
                     ..setup_request()
                 })
@@ -2291,7 +2465,15 @@ async fn replays_of(
     engine: &Engine,
     keep: concord_proxy::server::Keep,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-    engine.state.lock().await.as_ref()?.carried.replays(&keep)
+    engine
+        .config
+        .turn
+        .lock()
+        .await
+        .applied
+        .as_ref()?
+        .carried
+        .replays(&keep)
 }
 
 #[tokio::test]
@@ -2456,7 +2638,7 @@ async fn a_listener_keeps_its_certificate_across_reloads_but_not_into_the_next_l
 async fn a_delay_test_before_any_config_names_the_url_it_would_have_tested() {
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(concord_common::NullSink),
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::new()),
     });
     let result = engine
@@ -2490,11 +2672,17 @@ async fn a_rule_set_of_undeclared_behavior_serves_as_an_ip_list() {
          rules:\n  - MATCH,DIRECT\n",
     )
     .await;
-    let view = || engine.providers().get("any").unwrap();
-    assert_eq!((view().behavior, view().format), ("", ""));
+    let read = || {
+        let view = engine.providers().get("any").unwrap();
+        let ProviderHolds::Rules { behavior, format } = view.holds else {
+            panic!("{view:?}");
+        };
+        (behavior, format, view.count)
+    };
+    assert_eq!(read(), (None, None, 0));
     std::fs::write(home.path().join("any.list"), "10.0.0.0/8\n").unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
-        while (view().behavior, view().format, view().count) != ("ipcidr", "text", 1) {
+        while read() != (Some(Behavior::IpCidr), Some(Format::Text), 1) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2508,10 +2696,10 @@ async fn inspecting_a_rule_set_names_its_type_and_compiles_nothing() {
     let rules = home.path().join("providers/rules");
     std::fs::create_dir_all(&rules).unwrap();
     std::fs::write(rules.join("ips"), "10.0.0.0/8\n").unwrap();
-    let info = engine.inspect_rule_set("ips", "").await.unwrap();
+    let info = engine.inspect_rule_set("ips", "", false).await.unwrap();
     assert_eq!((info.behavior, info.format), ("ipcidr", "text"));
     assert!(!rules.join("ips.mrs").exists());
-    assert!(engine.inspect_rule_set("../ips", "").await.is_err());
+    assert!(engine.inspect_rule_set("../ips", "", false).await.is_err());
 }
 
 #[tokio::test]
@@ -2527,7 +2715,7 @@ proxy-providers:
 proxy-groups: [{name: g, type: select, use: [p]}]
 ";
     let body = "proxies:
-  - {name: n-a, type: easytier}
+  - {name: n-a, type: zerotier}
   - {name: n-b, type: socks5, server: 192.0.2.1, port: 1080}
 ";
     let file = home.path().join("p.yaml");
@@ -2537,7 +2725,7 @@ proxy-groups: [{name: g, type: select, use: [p]}]
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let out = engine.outbounds().unwrap();
     let provider = out.provider("p").unwrap();
     provider.initial().await.unwrap();
@@ -2583,7 +2771,7 @@ async fn memory_stats_require_a_live_initialized_engine() {
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    let guard = engine.tun.lock().await;
+    let guard = engine.config.turn.lock().await;
     let stats = engine.extended_memory_stats(true).await.unwrap();
     assert!(stats.detail.unwrap().tun.is_none());
     let detail = stats.detail.unwrap();
@@ -2626,28 +2814,30 @@ async fn memory_stats_follow_the_live_tun_generation() {
     let options = TunOptions::default();
     let (device, net) = fake_device(8, 2048);
     let starting = start_fake_device(&options, Default::default(), TestDevice(device)).unwrap();
-    let mut slot = engine.tun.lock().await;
-    slot.admit(starting).await.unwrap();
+    let mut state = engine.config.turn.lock().await;
+    state.tun.admit(starting).await.unwrap();
     assert!(net.inject(&[0; 20]));
     until("TUN did not read the packet", || {
-        slot.stats().is_some_and(|s| s.rx_packets == 1)
+        engine.tun_stats().is_some_and(|s| s.rx_packets == 1)
     })
     .await;
-    let first = slot.stats().unwrap();
-    drop(slot);
+    let first = engine.tun_stats().unwrap();
     let stats = engine.extended_memory_stats(true).await.unwrap();
     assert_eq!(stats.detail.unwrap().tun, Some(first));
-    let mut slot = engine.tun.lock().await;
-    assert_eq!(slot.stats(), Some(first));
     assert!(net.inject(&[0]));
-    until("ended TUN is still reported", || slot.stats().is_none()).await;
-    slot.close().await;
-    assert!(slot.stats().is_none());
-    slot.admit(start_fake(&options, Default::default()).unwrap())
+    until("ended TUN is still reported", || {
+        engine.tun_stats().is_none()
+    })
+    .await;
+    state.tun.close().await;
+    assert!(engine.tun_stats().is_none());
+    state
+        .tun
+        .admit(start_fake(&options, Default::default()).unwrap())
         .await
         .unwrap();
-    assert_eq!(slot.stats().unwrap().rx_packets, 0);
-    slot.close().await;
-    drop(slot);
+    assert_eq!(engine.tun_stats().unwrap().rx_packets, 0);
+    state.tun.close().await;
+    drop(state);
     engine.shutdown().await;
 }

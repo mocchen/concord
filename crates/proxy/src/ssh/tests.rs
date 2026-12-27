@@ -455,8 +455,8 @@ async fn a_session_made_across_a_reset_is_not_kept() {
     echo_through(&*outbound, target, 5).await.unwrap();
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        2,
-        "the next request went over the session made before the reset"
+        1,
+        "the dial the reset ended still reached the server"
     );
     assert!(outcome.is_err());
 }
@@ -489,29 +489,16 @@ async fn serve_reporting() -> (u16, mpsc::UnboundedReceiver<Result<(), russh::Er
 }
 
 #[tokio::test]
-async fn a_session_a_reset_overtook_closes_without_disconnect() {
+async fn a_session_a_reset_ends_closes_without_disconnect() {
     let (port, mut ended) = serve_reporting().await;
     let target = echo_server().await;
     let outbound = client(port, json!({"server": "localhost", "password": "hunter2"})).unwrap();
-    let held = HeldLookup::new();
-    let straddling = {
-        let (outbound, env) = (outbound.clone(), held.env());
-        tokio::spawn(async move {
-            let cx = DialCx::new(&env, Initiator::Direct, None);
-            outbound
-                .connect(&cx, &Address::new("127.0.0.1", target))
-                .await
-                .map(drop)
-        })
-    };
-    held.entered().await;
+    echo_through(&*outbound, target, 5).await.unwrap();
     outbound.reset_sessions();
-    held.release();
-    assert!(crate::testing::settled(straddling).await.is_err());
-    let overtaken = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
+    let reset = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
     assert!(
-        overtaken.unwrap().unwrap().is_err(),
-        "an overtaken session closes its TCP connection directly without DISCONNECT"
+        reset.unwrap().unwrap().is_err(),
+        "a session a reset ends closes its TCP connection without DISCONNECT"
     );
     echo_through(&*outbound, target, 5).await.unwrap();
     drop(outbound);
@@ -630,4 +617,106 @@ fn a_key_that_cannot_be_used_is_not_quoted() {
         assert!(err.contains(reason), "{err}");
         assert!(!err.contains("hunter2"), "{err}");
     }
+}
+
+#[test]
+fn host_key_accepts_authorized_keys_lines_and_prefixes() {
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let pub_line = key.public_key().to_openssh().unwrap();
+    for entry in [
+        format!("\r\n# ssh-keyscan output\r\n\r\n{pub_line}\r\n"),
+        format!("127.0.0.1 {pub_line}"),
+        format!("from=\"1.2.3.4,5.6.7.8\",command=\"echo \\\"hi\\\"\" {pub_line} comment"),
+    ] {
+        assert!(
+            client(22, json!({"host-key": [entry]})).is_ok(),
+            "expected host-key to parse: {entry:?}"
+        );
+    }
+    for bad in [
+        "# comment only\n\n".to_string(),
+        format!("from=\"unclosed {pub_line}"),
+        "not-a-key".to_string(),
+    ] {
+        let err = client(22, json!({"host-key": [bad]}))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("parse host key"), "{err}");
+    }
+    use base64::Engine;
+    let mut n = vec![0u8; 257];
+    if let Some(byte) = n.get_mut(1) {
+        *byte = 0x80;
+    }
+    if let Some(byte) = n.last_mut() {
+        *byte = 0x01;
+    }
+    let mut blob = Vec::new();
+    for part in [b"ssh-rsa".as_slice(), &[0x01, 0x00, 0x01], n.as_slice()] {
+        blob.extend_from_slice(&(u32::try_from(part.len()).unwrap()).to_be_bytes());
+        blob.extend_from_slice(part);
+    }
+    let rsa_pub = format!(
+        "ssh-rsa {}",
+        base64::engine::general_purpose::STANDARD.encode(blob)
+    );
+    let err = client(22, json!({"host-key": [format!("example.com {rsa_pub}")]}))
+        .err()
+        .unwrap();
+    assert!(err.is_unsupported(), "{err}");
+}
+
+#[test]
+fn host_key_algorithms_drop_unknown_and_rsa_while_others_remain() {
+    assert!(
+        client(
+            22,
+            json!({"host-key-algorithms": ["rsa-sha2-256", "no-such-algorithm", "ssh-ed25519"]})
+        )
+        .is_ok()
+    );
+    assert!(
+        client(22, json!({"host-key-algorithms": ["rsa-sha2-256"]}))
+            .err()
+            .is_some_and(|err| err.is_unsupported())
+    );
+    assert!(
+        client(
+            22,
+            json!({"host-key-algorithms": ["no-such-algorithm", "rsa-sha2-256"]})
+        )
+        .err()
+        .is_some_and(|err| err.is_unsupported())
+    );
+    let err = client(22, json!({"host-key-algorithms": ["no-such-algorithm"]}))
+        .err()
+        .unwrap();
+    assert!(!err.is_unsupported(), "{err}");
+}
+
+#[tokio::test]
+async fn multiline_host_key_pins_tab_separated_first_key_not_second() {
+    let key1: russh::keys::PrivateKey =
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[11; 32]).into();
+    let key2: russh::keys::PrivateKey =
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[22; 32]).into();
+    let pub1 = key1.public_key().to_openssh().unwrap();
+    let pub2 = key2.public_key().to_openssh().unwrap();
+    let (alg1, b64_1) = pub1.split_once(' ').unwrap();
+    let entry = format!("{alg1}\t\t{b64_1}\tcomment\n{pub2}\n");
+
+    let port1 = serve_passwords(key1, Arc::default()).await;
+    let port2 = serve_passwords(key2, Arc::default()).await;
+    let target = echo_server().await;
+
+    let to_first = client(port1, json!({"password": "hunter2", "host-key": [entry]})).unwrap();
+    echo_through(&*to_first, target, 64).await.unwrap();
+
+    let to_second = client(port2, json!({"password": "hunter2", "host-key": [entry]})).unwrap();
+    assert!(
+        echo_through(&*to_second, target, 64).await.is_err(),
+        "must pin the tab-separated first key, not skip to the second"
+    );
 }

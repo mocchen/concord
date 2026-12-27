@@ -83,7 +83,8 @@ impl Via {
         if self != Via::Tailscale {
             return leaf.associate_target(cx, target).await;
         }
-        let inner = cx.enter(&leaf.info().name)?;
+        let mut inner = cx.enter(&leaf.info().name)?;
+        inner.carrier = cx.carrier;
         let nodes = &cx.env.nodes;
         let wire = nodes.associate_via(TAILSCALE, &inner, target.addr).await?;
         Ok((wire, target))
@@ -111,10 +112,8 @@ pub(crate) fn stream_target(
 }
 
 fn hosts_address(runtime: &Runtime, host: &str) -> Option<IpAddr> {
-    let (Some(node), true) = runtime.dns.hosts().search(host, false) else {
-        return None;
-    };
-    node.rand_ip().filter(|ip| !runtime.dns.is_fake_ip(*ip))
+    let ip = runtime.dns.hosts().resolve(host)?.rand_ip()?;
+    (!runtime.dns.is_fake_ip(ip)).then_some(ip)
 }
 
 /// Where a forwarded datagram flow's session is sent: always an address.

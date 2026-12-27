@@ -1,3 +1,4 @@
+mod abort;
 mod arrival;
 #[cfg(any(test, feature = "fuzzing"))]
 mod audit;
@@ -76,6 +77,8 @@ pub struct StackConfig {
     pub tcp: TcpConfig,
     pub max_connections: usize,
     pub pool_limit: usize,
+    /// For packets a remote peer built. A TUN's come from the local kernel.
+    pub verify_tcp_checksum: bool,
 }
 
 impl Default for StackConfig {
@@ -84,6 +87,7 @@ impl Default for StackConfig {
             tcp: TcpConfig::default(),
             max_connections: MAX_CONNECTIONS,
             pool_limit: POOL_LIMIT,
+            verify_tcp_checksum: false,
         }
     }
 }
@@ -461,24 +465,6 @@ impl TcpStack {
         Ok((local, remote, seg, index))
     }
 
-    /// Parses an arriving segment and looks up its local connection. The caller can route
-    /// an unbound segment before it obtains any transmit resources for this stack.
-    pub fn arrival<'s, 'a>(
-        &'s mut self,
-        src: IpAddr,
-        dst: IpAddr,
-        l4: &'a [u8],
-    ) -> Result<TcpArrival<'s, 'a>, DropReason> {
-        let (local, remote, seg, index) = self.lookup_tcp(src, dst, l4)?;
-        Ok(TcpArrival {
-            stack: self,
-            seg,
-            local,
-            remote,
-            index,
-        })
-    }
-
     fn segment<'a>(
         &mut self,
         conn: &mut Conn,
@@ -579,10 +565,6 @@ impl TcpStack {
             .insert(tcb, 0, false)
             .ok_or_else(|| io::Error::from(io::ErrorKind::AddrInUse))?;
         Ok(NetStream::new(shared, local, remote))
-    }
-
-    pub fn is_bound(&self, local: SocketAddr, remote: SocketAddr) -> bool {
-        self.by_addr.contains_key(&(local, remote))
     }
 
     /// Runs application notifications and due timers and sends what is pending. Returns

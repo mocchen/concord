@@ -30,9 +30,9 @@ pub(crate) struct Dns {
 }
 
 impl Dns {
-    pub(crate) fn new(name: &str, tasks: Tasks) -> Self {
+    pub(crate) fn new(name: &str, kind: OutboundKind, tasks: Tasks) -> Self {
         Dns {
-            info: crate::direct::info(name, OutboundKind::Dns),
+            info: crate::direct::info(name, kind),
             tasks,
         }
     }
@@ -97,9 +97,10 @@ struct DnsSession {
 }
 
 impl PacketSession for DnsSession {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -196,7 +197,7 @@ mod tests {
     async fn a_connection_carries_length_prefixed_queries_to_the_resolver() {
         let env = served_env();
         let cx = DialCx::new(&env, Initiator::Other, None);
-        let dns = Dns::new("dns-out", crate::testing::test_tasks());
+        let dns = Dns::new("dns-out", OutboundKind::Dns, crate::testing::test_tasks());
         let mut stream = dns
             .connect(&cx, &Address::new("8.8.8.8", 53))
             .await
@@ -222,7 +223,7 @@ mod tests {
     async fn a_datagram_is_answered_from_the_address_it_was_sent_to() {
         let env = served_env();
         let cx = DialCx::new(&env, Initiator::Other, None);
-        let dns = Dns::new("dns-out", crate::testing::test_tasks());
+        let dns = Dns::new("dns-out", OutboundKind::Dns, crate::testing::test_tasks());
         let to = Address::new("1.1.1.1", 53);
         let session = dns.associate(&cx, &to).await.unwrap();
         let mut packet = PacketBuf::from_slice(b"\x00\x07query");
@@ -241,7 +242,7 @@ mod tests {
     async fn a_slow_datagram_does_not_hold_back_the_next() {
         let env = served_env();
         let cx = DialCx::new(&env, Initiator::Other, None);
-        let session = Dns::new("dns-out", crate::testing::test_tasks())
+        let session = Dns::new("dns-out", OutboundKind::Dns, crate::testing::test_tasks())
             .associate(&cx, &Address::new("1.1.1.1", 53))
             .await
             .unwrap();
@@ -264,7 +265,7 @@ mod tests {
         let env = served_env();
         let cx = DialCx::new(&env, Initiator::Other, None);
         let to = Address::new("1.1.1.1", 53);
-        let session = Dns::new("dns-out", crate::testing::test_tasks())
+        let session = Dns::new("dns-out", OutboundKind::Dns, crate::testing::test_tasks())
             .associate(&cx, &to)
             .await
             .unwrap();
@@ -283,7 +284,7 @@ mod tests {
         let env = served_env();
         let cx = DialCx::new(&env, Initiator::Other, None);
         let to = Address::new("1.1.1.1", 53);
-        let session = Dns::new("dns-out", crate::testing::test_tasks())
+        let session = Dns::new("dns-out", OutboundKind::Dns, crate::testing::test_tasks())
             .associate(&cx, &to)
             .await
             .unwrap();
@@ -301,7 +302,7 @@ mod tests {
     async fn an_unresolved_name_gets_the_placeholder_address() {
         let env = served_env();
         let cx = DialCx::new(&env, Initiator::Other, None);
-        let ip = Dns::new("dns-out", crate::testing::test_tasks())
+        let ip = Dns::new("dns-out", OutboundKind::Dns, crate::testing::test_tasks())
             .resolve_udp(&cx, "dns.test")
             .await;
         assert_eq!(ip.unwrap().unwrap().addr, IpAddr::V4(UNRESOLVED));
@@ -311,7 +312,7 @@ mod tests {
     async fn without_a_dns_server_dials_fail() {
         let env = test_env();
         let cx = DialCx::new(&env, Initiator::Other, None);
-        let dns = Dns::new("dns-out", crate::testing::test_tasks());
+        let dns = Dns::new("dns-out", OutboundKind::Dns, crate::testing::test_tasks());
         let to = Address::new("1.1.1.1", 53);
         assert!(dns.connect(&cx, &to).await.is_err());
         assert!(dns.associate(&cx, &to).await.is_err());

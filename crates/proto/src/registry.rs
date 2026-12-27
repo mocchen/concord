@@ -136,12 +136,8 @@ macro_rules! with_methods {
             { kind: unary, fun: config_general, name: "config.general", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::GeneralState, event: (), policy: None, cap: None }
             { kind: unary, fun: config_validate, name: "config.validate", exec: Concurrent, params: $crate::types::ConfigValidateParams, result: $crate::types::ConfigValidateResult, event: (), policy: None, cap: None }
             { kind: unary, fun: config_decrypt, name: "config.decrypt", exec: Concurrent, params: $crate::types::ConfigDecryptParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
-            { kind: unary, fun: config_read, name: "config.read", exec: Concurrent, params: $crate::types::ConfigReadParams, result: $crate::types::ConfigReadResult, event: (), policy: None, cap: None }
 
             { kind: unary, fun: profile_inspect, name: "profile.inspect", exec: Concurrent, params: $crate::types::ProfileParams, result: $crate::types::ProfileInspect, event: (), policy: None, cap: None }
-            { kind: unary, fun: profile_outbounds, name: "profile.outbounds", exec: Concurrent, params: $crate::types::ProfileParams, result: $crate::types::ProfileOutbounds, event: (), policy: None, cap: None }
-            { kind: unary, fun: profile_build, name: "profile.build", exec: Concurrent, params: $crate::types::ProfileBuildParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
-            { kind: unary, fun: profile_clear_effect, name: "profile.clearEffect", exec: Concurrent, params: $crate::types::ClearEffectParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
 
             { kind: unary, fun: proxy_groups, name: "proxy.groups", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::ProxyGroups, event: (), policy: None, cap: None }
             { kind: stream, fun: proxy_watch, name: "proxy.watch", exec: Inline, params: $crate::types::ProxyWatchParams, result: $crate::types::ProxyGroups, event: $crate::types::ProxyDelta, policy: Latest, cap: None }
@@ -188,7 +184,7 @@ macro_rules! with_methods {
             { kind: stream, fun: events_watch, name: "events.watch", exec: Inline, params: $crate::types::EventsWatchParams, result: $crate::types::Empty, event: $crate::types::CoreEvent, policy: Resync, cap: None }
             { kind: stream, fun: engine_state, name: "engine.state", exec: Inline, params: $crate::types::EngineStateParams, result: $crate::types::EngineStatus, event: $crate::types::EngineStatus, policy: Latest, cap: None }
 
-            { kind: unary, fun: engine_start, name: "engine.start", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: engine_start, name: "engine.start", exec: Serial, params: $crate::types::EngineStartParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: engine_stop, name: "engine.stop", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_start, name: "tun.start", exec: Serial, params: $crate::types::TunStartParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_stop, name: "tun.stop", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }

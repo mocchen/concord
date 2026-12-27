@@ -45,6 +45,8 @@ mod jls;
 mod realm;
 #[path = "interop/t1.rs"]
 mod t1;
+#[path = "interop/trusttunnel.rs"]
+mod trusttunnel;
 #[path = "interop/vless_encryption.rs"]
 mod vless_encryption;
 #[path = "interop/xray.rs"]
@@ -99,9 +101,10 @@ const DATAGRAM_HOPS: [&str; 4] = [
 struct UdpHop(UdpSocket);
 
 impl PacketSession for UdpHop {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut std::task::Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> std::task::Poll<io::Result<()>> {
@@ -596,6 +599,7 @@ fn cases(certs: &Certs) -> Vec<Case> {
     all.extend(t1::cases(certs));
     all.extend(jls::cases(certs));
     all.extend(realm::cases(certs));
+    all.extend(trusttunnel::cases(certs));
     all.push(case(
         "socks-open",
         "socks5",
@@ -741,6 +745,14 @@ fn shadowtls_layer_cases(certs: &Certs) -> Vec<Case> {
     let (extra, client, decoy) = shadowtls_layer("vmess-shadowtls-v2", 2, certs);
     let vmess = vmess_case("vmess-shadowtls-v2", client, Udp::OneDestination, 0, &extra);
     all.push(with_decoy(vmess, decoy));
+
+    for fingerprint in ["firefox", "safari"] {
+        let name = format!("vmess-shadowtls-v3-{fingerprint}");
+        let (extra, client, decoy) = shadowtls_layer(&name, 3, certs);
+        let client = merge(client, json!({"client-fingerprint": fingerprint}));
+        let vmess = vmess_case(&name, client, Udp::OneDestination, 0, &extra);
+        all.push(with_decoy(vmess, decoy));
+    }
 
     let (extra, client, decoy) = shadowtls_layer("vless-ws-shadowtls-v3", 3, certs);
     let client = merge(client, json!({"network": "ws", "ws-opts": {"path": "/vl"}}));

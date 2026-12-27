@@ -9,10 +9,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::alphabet::STANDARD as BASE64_ALPHABET;
-use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use bytes::BytesMut;
+use concord_common::basic;
 use concord_common::linger::linger;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::{InboundKind, PeekedStream, Stream};
@@ -20,17 +18,13 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::{Instant, timeout_at};
 
 use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
-use crate::spec::{AuthMode, Authenticated, CredentialPolicy};
+use crate::spec::{Asks, Authenticated};
 use body::MessageFraming;
 use forward::Upstreams;
 use head::{Headers, RequestHead, read_request_head};
 use target::parse_authority;
 
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(4);
-const BASIC_BASE64: GeneralPurpose = GeneralPurpose::new(
-    &BASE64_ALPHABET,
-    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-);
 
 pub(crate) struct Session<'a, S> {
     rd: ReadHalf<S>,
@@ -151,24 +145,15 @@ enum Credential {
 }
 
 impl Credential {
-    fn read(headers: &Headers, creds: CredentialPolicy<'_>) -> Self {
+    fn read(headers: &Headers, creds: impl Asks) -> Self {
         let Some(value) = headers.get("Proxy-Authorization") else {
             return Self::Missing;
         };
-        let Some(encoded) = value
-            .split_at_checked(6)
-            .and_then(|(s, rest)| s.eq_ignore_ascii_case(b"Basic ").then_some(rest))
-            .filter(|cred| !cred.is_empty())
-        else {
+        let Some(token) = basic::token(value) else {
             return Self::NotBasic;
         };
-        BASIC_BASE64
-            .decode(encoded)
-            .ok()
-            .and_then(|plain| {
-                let mut parts = plain.splitn(2, |&b| b == b':');
-                creds.authenticate(parts.next().zip(parts.next()))
-            })
+        basic::decode(token)
+            .and_then(|plain| creds.authenticate(basic::split(&plain)))
             .map_or(Self::Refused, Self::Accepted)
     }
 }
@@ -180,10 +165,10 @@ pub(super) enum ConnAuth {
 }
 
 impl ConnAuth {
-    fn initial(creds: CredentialPolicy<'_>) -> Self {
-        match creds.mode() {
-            AuthMode::Open => Self::Open(Client::default()),
-            AuthMode::Required(_) => Self::Pending,
+    fn initial(creds: impl Asks) -> Self {
+        match creds.requires() {
+            false => Self::Open(Client::default()),
+            true => Self::Pending,
         }
     }
 
@@ -194,11 +179,7 @@ impl ConnAuth {
         }
     }
 
-    fn authenticate(
-        &mut self,
-        headers: &Headers,
-        creds: CredentialPolicy<'_>,
-    ) -> Result<bool, u16> {
+    fn authenticate(&mut self, headers: &Headers, creds: impl Asks) -> Result<bool, u16> {
         let next = match (Credential::read(headers, creds), &*self) {
             (
                 Credential::Accepted(auth @ (Authenticated::Host | Authenticated::VerifiedUser(_))),
@@ -309,7 +290,7 @@ pub(crate) async fn serve<S: Stream>(
     ctx: Arc<ListenCtx>,
     stream: S,
     peer: Peer,
-    creds: CredentialPolicy<'_>,
+    creds: impl Asks,
     permit: OwnedQuotaGuard,
     handshake_quota: Arc<Quota>,
 ) {
@@ -324,7 +305,7 @@ async fn serve_session<S: Stream>(
     ctx: Arc<ListenCtx>,
     stream: S,
     peer: Peer,
-    creds: CredentialPolicy<'_>,
+    creds: impl Asks,
     permit: OwnedQuotaGuard,
     handshake_quota: Arc<Quota>,
     upstreams: &Upstreams,
@@ -438,7 +419,11 @@ async fn connect<S: Stream>(
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
     use super::*;
+    use crate::spec::CredentialPolicy;
 
     fn headers(pairs: &[(&str, &str)]) -> Headers {
         let mut headers = Headers::default();
@@ -449,7 +434,7 @@ mod tests {
     }
 
     fn basic(user: &str, pass: &str) -> String {
-        format!("Basic {}", BASIC_BASE64.encode(format!("{user}:{pass}")))
+        format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))
     }
 
     fn auth_once(headers: &Headers, creds: CredentialPolicy<'_>) -> Result<Client, u16> {
@@ -492,7 +477,7 @@ mod tests {
         assert_eq!(auth_once(&h, creds), Err(403));
         let h = headers(&[(
             "Proxy-Authorization",
-            &format!("Basic {}", BASIC_BASE64.encode("nocolon")),
+            &format!("Basic {}", STANDARD.encode("nocolon")),
         )]);
         assert_eq!(auth_once(&h, creds), Err(403));
         let h = headers(&[("proxy-authorization", &basic("alice", "pw").to_lowercase())]);
@@ -593,7 +578,7 @@ mod tests {
         let raw_header = |plain: &[u8]| {
             headers(&[(
                 "Proxy-Authorization",
-                &format!("Basic {}", BASIC_BASE64.encode(plain)),
+                &format!("Basic {}", STANDARD.encode(plain)),
             )])
         };
 
@@ -659,19 +644,17 @@ mod tests {
             ..Default::default()
         });
         let loopback = std::net::Ipv4Addr::LOCALHOST.into();
-        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
-            &crate::ListenSpec::default(),
-        )));
-        shared.publish(Arc::new(crate::ctx::Snapshot {
+        let policy = Arc::new(crate::spec::Policy::from_spec(&crate::ListenSpec::default()));
+        let snapshot = Arc::new(crate::ctx::Snapshot {
             handler: Arc::new(EchoOnce),
-            policy: Arc::new(crate::spec::Policy::from_spec(&crate::ListenSpec::default())),
+            policy: policy.clone(),
             tls: None,
-        }));
+        });
         let ctx = Arc::new(ListenCtx {
-            shared: shared.clone(),
-            snapshot: shared.load(),
+            snapshot: snapshot.clone(),
             name: Arc::from("http"),
             special: None,
+            shown: None,
         });
         let peer = Peer {
             src: "127.0.0.1:40003".parse().unwrap(),
@@ -719,21 +702,19 @@ mod tests {
         use std::net::SocketAddr;
         use tokio::io::AsyncReadExt;
 
-        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
+        let policy = Arc::new(crate::spec::Policy::from_spec(
             &crate::spec::ListenSpec::default(),
-        )));
-        shared.publish(Arc::new(crate::ctx::Snapshot {
+        ));
+        let snapshot = Arc::new(crate::ctx::Snapshot {
             handler: Arc::new(EchoOnce),
-            policy: Arc::new(crate::spec::Policy::from_spec(
-                &crate::spec::ListenSpec::default(),
-            )),
+            policy: policy.clone(),
             tls: None,
-        }));
+        });
         let ctx = Arc::new(ListenCtx {
-            shared: shared.clone(),
-            snapshot: shared.load(),
+            snapshot: snapshot.clone(),
             name: Arc::from("http"),
             special: None,
+            shown: None,
         });
         let peer = Peer {
             src: "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
@@ -890,19 +871,16 @@ mod tests {
             ..Default::default()
         };
         let policy = Arc::new(crate::spec::Policy::from_spec(&spec));
-        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
-            &spec,
-        )));
-        shared.publish(Arc::new(crate::ctx::Snapshot {
+        let snapshot = Arc::new(crate::ctx::Snapshot {
             handler: Arc::new(OkOnce),
             policy: policy.clone(),
             tls: None,
-        }));
+        });
         let ctx = Arc::new(ListenCtx {
-            shared: shared.clone(),
-            snapshot: shared.load(),
+            snapshot: snapshot.clone(),
             name: Arc::from("http"),
             special: None,
+            shown: None,
         });
         let peer = Peer {
             src: "127.0.0.1:40001".parse::<SocketAddr>().unwrap(),
@@ -1012,19 +990,17 @@ mod tests {
         }
 
         let default_spec = crate::ListenSpec::default();
-        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
-            &default_spec,
-        )));
-        shared.publish(Arc::new(crate::ctx::Snapshot {
+        let policy = Arc::new(crate::spec::Policy::from_spec(&default_spec));
+        let snapshot = Arc::new(crate::ctx::Snapshot {
             handler: Arc::new(EchoOnce),
-            policy: Arc::new(crate::spec::Policy::from_spec(&default_spec)),
+            policy: policy.clone(),
             tls: None,
-        }));
+        });
         let ctx = Arc::new(ListenCtx {
-            shared: shared.clone(),
-            snapshot: shared.load(),
+            snapshot: snapshot.clone(),
             name: Arc::from("http"),
             special: None,
+            shown: None,
         });
         let peer = Peer {
             src: "127.0.0.1:40002".parse().unwrap(),
@@ -1102,7 +1078,7 @@ mod tests {
             policy.authenticator("127.0.0.1".parse().unwrap()),
             policy.host("127.0.0.1".parse().unwrap()),
         );
-        let encoded = BASIC_BASE64.encode("alice:secret");
+        let encoded = STANDARD.encode("alice:secret");
         assert_eq!(
             auth_once(
                 &headers(&[("Proxy-Authorization", &format!("Basic {encoded}"))]),
@@ -1122,14 +1098,11 @@ mod tests {
         // 2. When the next request head is ALREADY buffered in rbuf, crossing the 15 s deadline
         //    must reject it immediately instead of parsing or issuing another 407.
         tokio::time::pause();
-        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
-            &spec,
-        )));
         let ctx = Arc::new(ListenCtx {
-            shared: shared.clone(),
-            snapshot: shared.load(),
+            snapshot: crate::ctx::Snapshot::unset(),
             name: Arc::from("http"),
             special: None,
+            shown: None,
         });
         let peer = Peer {
             src: "127.0.0.1:40002".parse::<SocketAddr>().unwrap(),

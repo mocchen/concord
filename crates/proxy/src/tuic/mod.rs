@@ -8,16 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
 use concord_config::proxy::{ProxyDef, TuicOpts};
 use concord_quic::{
-    BbrProfile, CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, Transport, bbr_factory,
-    bbr_window, io_error, or_default,
+    CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, Transport, io_error, or_default,
 };
 use quinn::TransportConfig;
-use quinn::congestion::ControllerFactory;
 
 use self::conn::Pool;
 use self::stream::{check_response, v4_response};
@@ -26,7 +22,7 @@ use self::wire::Version;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::Egress;
-use crate::quic::{LinkTransport, QuicLink, node_crypto};
+use crate::quic::{LinkTransport, QuicLink, controller, node_crypto};
 use crate::uot;
 
 const MAX_FRAME: usize = 1400;
@@ -48,7 +44,6 @@ struct Tuic {
     shared: Arc<Shared>,
     tcp: Pool,
     udp: Pool,
-    max_open: i64,
     max_packet: usize,
     request_timeout: Duration,
     fast_open: bool,
@@ -57,13 +52,7 @@ struct Tuic {
 
 impl Tuic {
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let slot = if cx.barred().is_some() {
-            conn::Slot::new(false)
-        } else {
-            self.tcp.pick(false, self.max_open)
-        };
-        let live = slot.live(&self.shared, cx).await?;
-        let counted = slot.count();
+        let (live, counted) = self.tcp.live(&self.shared, cx).await?;
         let (mut send, mut recv) = live.quic.conn.open_bi().await.map_err(io_error)?;
         let head = wire::connect(self.shared.version, dst)?;
         if self.shared.version == Version::V5 {
@@ -105,6 +94,10 @@ impl Outbound for Tuic {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.shared.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         self.open_stream(cx, dst).await
     }
@@ -118,18 +111,13 @@ impl Outbound for Tuic {
             let stream = self.open_stream(cx, &uot::destination(version)).await?;
             return uot::session(stream, version, hint, &self.shared.link.tasks);
         }
-        let slot = if cx.barred().is_some() {
-            conn::Slot::new(true)
-        } else {
-            self.udp.pick(true, self.max_open)
-        };
-        let live = slot.live(&self.shared, cx).await?;
+        let (live, counted) = self.udp.live(&self.shared, cx).await?;
         let relay = Relay {
             version: self.shared.version,
             mode: self.shared.udp_mode,
             max_packet: self.max_packet,
         };
-        Ok(Arc::new(TuicPackets::new(live, relay, slot.count())?))
+        Ok(Arc::new(TuicPackets::new(live, relay, counted)?))
     }
 
     fn reset_sessions(&self) {
@@ -138,29 +126,12 @@ impl Outbound for Tuic {
     }
 }
 
-/// mihomo's `common.SetCongestionController`, the same for its client and its server; any
-/// other name keeps quic-go's Cubic.
-pub(crate) fn controller(
-    name: &str,
-    bbr_profile: &str,
-    cwnd: u32,
-) -> Option<Arc<dyn ControllerFactory + Send + Sync>> {
-    match name {
-        "cubic" => Some(Arc::new(concord_quic::cubic())),
-        "new_reno" => Some(Arc::new(concord_quic::new_reno())),
-        "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => Some(bbr_factory(
-            BbrProfile::parse(bbr_profile),
-            bbr_window(cwnd),
-        )),
-        _ => None,
-    }
-}
-
 fn transport(
     opts: &TuicOpts,
     heartbeat: Duration,
     max_open: u32,
     frame: usize,
+    limit: Option<concord_common::QuicWindowLimit>,
 ) -> Arc<TransportConfig> {
     Transport {
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
@@ -171,7 +142,12 @@ fn transport(
         datagram_frame: u64::try_from(frame).unwrap_or(u64::MAX),
         streams: Some(u64::from(max_open + max_open.div_ceil(10))),
         mtu_discovery: !opts.disable_mtu_discovery,
-        congestion: controller(&opts.congestion_controller, &opts.bbr_profile, opts.cwnd),
+        congestion: Some(controller(
+            &opts.congestion_controller,
+            &opts.bbr_profile,
+            opts.cwnd,
+        )),
+        limit,
     }
     .build()
 }
@@ -203,16 +179,8 @@ pub(crate) fn build(
     }
     let (server_name, tls) = node_crypto(&tls_def, &opts.server, "h3", ctx)?;
 
-    let heartbeat = Duration::from_millis(if opts.heartbeat_interval == 0 {
-        10_000
-    } else {
-        u64::from(opts.heartbeat_interval)
-    });
-    let request_timeout = Duration::from_millis(if opts.request_timeout == 0 {
-        8_000
-    } else {
-        u64::from(opts.request_timeout)
-    });
+    let heartbeat = Duration::from_millis(or_default(opts.heartbeat_interval, 10_000));
+    let request_timeout = Duration::from_millis(or_default(opts.request_timeout, 8_000));
     let max_open = if opts.max_open_streams == 0 {
         MAX_OPEN_STREAMS
     } else {
@@ -267,7 +235,13 @@ pub(crate) fn build(
         server: Address::new(host, opts.port),
         server_name: (!opts.disable_sni).then_some(server_name),
         crypto: tls,
-        transport: LinkTransport::Fixed(transport(opts, heartbeat, client_max_open, frame)),
+        transport: LinkTransport::Fixed(transport(
+            opts,
+            heartbeat,
+            client_max_open,
+            frame,
+            ctx.quic_windows,
+        )),
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
@@ -288,11 +262,10 @@ pub(crate) fn build(
         info: shared
             .link
             .egress
-            .info(OutboundKind::Tuic, &opts.server, opts.port, true),
+            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
         shared,
-        tcp: Pool::default(),
-        udp: Pool::default(),
-        max_open: i64::from(client_max_open),
+        tcp: Pool::new(false, i64::from(client_max_open)),
+        udp: Pool::new(true, i64::from(client_max_open)),
         max_packet,
         request_timeout,
         fast_open: opts.fast_open,
@@ -311,9 +284,44 @@ mod tests {
             Duration::from_secs(10),
             MAX_OPEN_STREAMS,
             MAX_FRAME,
+            None,
         );
         let debug = format!("{cfg:?}");
         let expected = format!("send_window: {},", 2 * STREAM_WINDOW);
         assert!(debug.contains(&expected), "{expected} not in {debug}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "the server is a loopback socket")]
+    async fn a_reset_ends_a_dial_in_progress() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = serde_json::json!({
+            "name": "tuic", "type": "tuic", "server": "127.0.0.1",
+            "port": silent.local_addr().unwrap().port(), "token": "t", "skip-cert-verify": true,
+        });
+        let parsed = concord_config::parse_proxy(
+            raw.as_object().unwrap(),
+            &concord_config::Capabilities::full(),
+        );
+        let concord_config::ProxyParse::Ok(def) = parsed.unwrap() else {
+            panic!("tuic was quarantined");
+        };
+        let concord_config::proxy::ProxyKind::Tuic(opts) = &def.kind else {
+            unreachable!()
+        };
+        let trust = concord_tls::TrustStore::new(b"", vec![]);
+        let ctx = BuildCtx::new(trust, crate::testing::test_tasks());
+        let node = build(&def, opts, &ctx).unwrap();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, concord_common::Initiator::Direct, None);
+        let dst = Address::new("example.com", 443);
+        let mut hello = [0; 1500];
+        let reset = async {
+            silent.recv_from(&mut hello).await.unwrap();
+            node.reset_sessions();
+        };
+        let both = async { tokio::join!(node.connect(&cx, &dst), reset).0.is_err() };
+        let failed = tokio::time::timeout(Duration::from_secs(5), both).await;
+        assert!(failed.expect("the dial outlived the reset"));
     }
 }

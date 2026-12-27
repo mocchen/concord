@@ -1,17 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::health::HealthWatch;
-use crate::node::{Ghost, Node};
+pub use concord_config::members::Emptiness;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Emptiness {
-    NotEmpty,
-    /// Nothing to pick, and the empty fallback answers.
-    Fallback,
-    /// Every member that would match is a node the core dropped.
-    Quarantined,
-}
+use crate::health::HealthWatch;
+use crate::node::{Ghost, Leaf, Node};
 
 pub struct Members {
     id: u64,
@@ -70,6 +63,14 @@ impl Members {
             versions,
             emptiness,
             watch,
+        }
+    }
+
+    pub(crate) fn only_direct(&self, empty_fallback: &Leaf) -> bool {
+        match self.emptiness {
+            Emptiness::NotEmpty => self.nodes.iter().all(Node::only_direct),
+            Emptiness::Fallback => empty_fallback.info().kind.is_direct(),
+            Emptiness::Quarantined => false,
         }
     }
 

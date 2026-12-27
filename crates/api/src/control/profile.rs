@@ -3,7 +3,7 @@ use concord_proto::ApiError;
 use concord_proto::types::*;
 use serde_json::{Map, Value};
 
-use super::{Control, core_error, data_error};
+use super::{Control, data_error};
 use crate::convert;
 
 fn mappings(values: Vec<Value>, field: &str) -> Result<Vec<Map<String, Value>>, ApiError> {
@@ -39,44 +39,6 @@ impl Control {
             .await
             .map_err(data_error)?;
         Ok(convert::profile_inspect(base))
-    }
-
-    pub(super) async fn profile_outbounds(
-        &self,
-        params: ProfileParams,
-    ) -> Result<ProfileOutbounds, ApiError> {
-        let outbounds = ops::profile_outbounds(self.read_scope(), params.profile.path)
-            .await
-            .map_err(data_error)?;
-        Ok(convert::profile_outbounds(outbounds))
-    }
-
-    pub(super) async fn profile_build(
-        &self,
-        params: ProfileBuildParams,
-    ) -> Result<TextResult, ApiError> {
-        let merged = ops::merge_profile(
-            self.read_scope(),
-            params.profile.path,
-            params.overlay.to_string(),
-        )
-        .await
-        .map_err(data_error)?;
-        self.text_result(params.output, merged)
-    }
-
-    pub(super) async fn profile_clear_effect(
-        &self,
-        params: ClearEffectParams,
-    ) -> Result<Empty, ApiError> {
-        if params.profile_id <= 0 {
-            return Err(ApiError::invalid_field("profileId", "must be positive"));
-        }
-        self.require_initialized()?;
-        self.engine
-            .clear_effect(params.profile_id)
-            .map_err(core_error)?;
-        Ok(Empty {})
     }
 
     pub(super) async fn validate_proxies(

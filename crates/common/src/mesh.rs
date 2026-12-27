@@ -47,7 +47,7 @@ impl std::error::Error for Refused {}
 
 #[cfg(feature = "io")]
 pub use claims::{
-    MeshClaims, NameClaim, NameClaimOutcome, ask_completed, policy_for, resolve_name_claim,
+    MeshClaims, NameClaim, NameClaimOutcome, Placed, ask_completed, policy_for, resolve_name_claim,
 };
 #[cfg(feature = "io")]
 pub use control::{
@@ -76,7 +76,7 @@ mod claims {
 
     use async_trait::async_trait;
 
-    use crate::Address;
+    use crate::{Address, LookupIps};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum NameClaim {
@@ -91,6 +91,12 @@ mod claims {
         Guarded,
     }
 
+    #[derive(Clone, Debug)]
+    pub struct Placed {
+        pub ips: LookupIps,
+        pub outside: bool,
+    }
+
     #[async_trait]
     pub trait MeshClaims: Send + Sync {
         fn name(&self, host: &str) -> NameClaim;
@@ -102,6 +108,22 @@ mod claims {
 
         /// Whether the network routes subnets, which a name outside it may resolve into.
         fn has_subnets(&self) -> bool;
+
+        /// Whether the network is sure `ip` is not its own; any doubt is a no.
+        fn outside(&self, ip: IpAddr) -> bool {
+            let _ = ip;
+            false
+        }
+
+        /// Asks the network for `host`; `None` when it was not asked, which the dial then does.
+        async fn place(
+            &self,
+            host: &str,
+            deadline: tokio::time::Instant,
+        ) -> Option<io::Result<Placed>> {
+            let _ = (host, deadline);
+            None
+        }
 
         /// The names a single label stands for in the network, in the order its resolver
         /// tries them; none for any other name. `answer` takes each as it is written.
@@ -299,3 +321,20 @@ mod control {
         async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing>;
     }
 }
+
+/// The ports of this device's loopback that peers of the joined network may reach at the same
+/// number of the device's own address on that network.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundPorts {
+    pub tcp: std::collections::BTreeSet<u16>,
+    pub udp: std::collections::BTreeSet<u16>,
+}
+
+impl InboundPorts {
+    pub fn is_empty(&self) -> bool {
+        self.tcp.is_empty() && self.udp.is_empty()
+    }
+}
+
+/// Where a node serves its PeerAPI, which no port table may take over.
+pub const PEERAPI_PORT: u16 = 1;

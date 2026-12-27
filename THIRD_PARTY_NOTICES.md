@@ -59,7 +59,7 @@ Dependencies that need a note:
   the BSD-3-Clause terms below. Concord uses the unmodified crate from crates.io; its source is at
   https://github.com/mullvad/gotatun.
 - **russh 0.65** (SSH outbound): Apache-2.0.
-- **rquickjs 0.14** (MITM scripts): MIT, Copyright (c) 2020 Mees Delzenne. It embeds QuickJS, which is MIT.
+- **rquickjs 0.15** (MITM scripts): MIT, Copyright (c) 2020 Mees Delzenne. It embeds QuickJS, which is MIT.
 - **boring / boring-sys 5.4** (BoringSSL for client fingerprints): `boring` is Apache-2.0 and `boring-sys` is MIT. The
   BoringSSL sources `boring-sys` builds were not audited for this file. `aws-lc-rs` and `aws-lc-sys` declare ISC, MIT, MIT-0,
   BSD-3-Clause and Apache-2.0 terms; the `fips` feature stays off because `aws-lc-fips-sys` declares the OpenSSL licence.
@@ -70,14 +70,20 @@ Dependencies that need a note:
   the `wintun.h` API, which is all tun-rs does; the licence text has to ship with the core.
 - **The Tailscale library** (`crates/tsnet/go`, built into `libconcord_tsnet` and shipped beside the core) links Go
   modules under their own licences, read from the module cache for the versions `go.sum` pins:
-  - BSD-3-Clause: the Go standard library, metacubex/tailscale (Tailscale Inc & contributors),
-    go4.org/netipx (The Inet.af AUTHORS), klauspost/compress, and the
-    Go Authors' golang.org/x/{crypto,exp,net,sync,sys,term,text,time} and metacubex/{cpu,edwards25519,hkdf,hpke,http,jsonv2,mlkem,tls};
-  - MIT: metacubex/tailscale-wireguard-go (WireGuard LLC), metacubex/bart, fxamacker/cbor, x448/float16,
-    josharian/native, jsimonetti/rtnetlink, mdlayher/netlink, mdlayher/socket, tailscale/certstore,
-    tailscale/go-winio;
+  - BSD-3-Clause: the Go standard library, sagernet/tailscale (Tailscale Inc & contributors), filippo.io/edwards25519,
+    alexbrainman/sspi, dblohm7/wingoes, go-json-experiment/json, hdevalence/ed25519consensus,
+    tailscale/web-client-prebuilt, go4.org/netipx (The Inet.af AUTHORS), klauspost/compress, and the
+    Go Authors' golang.org/x/{crypto,exp,net,oauth2,sync,sys,term,text,time};
+  - BSD-2-Clause: godbus/dbus, huin/goupnp;
+  - ISC: coder/websocket;
+  - MIT: sagernet/wireguard-go (WireGuard LLC), gaissmai/bart, fxamacker/cbor, x448/float16, jsimonetti/rtnetlink,
+    mdlayher/netlink, mdlayher/socket, tailscale/certstore, tailscale/go-winio, golang.zx2c4.com/wintun,
+    golang.zx2c4.com/wireguard/windows;
   - Apache-2.0: golang/groupcache, pires/go-proxyproto, safchain/ethtool, go4.org/mem;
-  - GPL-3.0: metacubex/randv2.
+  - GPL-3.0: sagernet/sing.
+- **EasyTier**: the core links `easytier-core` and `easytier-proto` from https://github.com/EasyTier/EasyTier at
+  `2abb1676b475947e46c527b57acc5f296cb48482`, LGPL-3.0, Copyright (c) the EasyTier authors. `easytier-proto` is built
+  from the changed copy in `vendor/easytier-proto/`, described in `vendor/PATCHES.md`.
 - **`assets/ca-certificates.crt`** is embedded into the core as the CA bundle. The file in this repository is empty;
   CI fills it before building (Concord's `Check` job, and FlClash's build jobs for the copy they check out). If it is
   filled from Mozilla's root store, that data is MPL-2.0.

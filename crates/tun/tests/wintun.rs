@@ -119,6 +119,410 @@ async fn every_ipv4_prefix_is_on_the_adapter() {
     );
 }
 
+/// The adapter's interface GUID, lower-case and without braces.
+fn guid_on(alias: &str) -> String {
+    let script = format!("(Get-NetAdapter -Name '{alias}').InterfaceGuid");
+    let shown = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&shown.stdout)
+        .trim()
+        .trim_matches(['{', '}'])
+        .to_ascii_lowercase()
+}
+
+fn created_guid(device: Option<&str>) -> (String, String) {
+    let options = TunOptions {
+        device: device.map(str::to_owned),
+        inet4_address: Prefix::new([198, 18, 245, 1].into(), 30)
+            .into_iter()
+            .collect(),
+        ..TunOptions::default()
+    };
+    let device = TunDevice::create(&options).unwrap();
+    (device.name().to_owned(), guid_on(device.name()))
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights and creates a wintun adapter"]
+async fn an_adapter_keeps_the_guid_of_its_name_across_recreation() {
+    let named = "concord-wintun-guid";
+    for _ in 0..2 {
+        assert_eq!(
+            created_guid(Some(named)).1,
+            "1cb491f3-c9cd-c55e-55eb-bf228c3f8a09"
+        );
+    }
+    assert_eq!(
+        created_guid(Some("concord-wintun-guid2")).1,
+        "57cafd76-21f9-5ba4-aef4-455cb071b421"
+    );
+    let (name, guid) = created_guid(None);
+    assert_eq!(name, "tun0");
+    assert_eq!(guid, "0dccc63e-5622-3880-1e09-7cc9c46ad7b4");
+}
+
+/// Every wintun export takes at most three register-sized arguments, so one signature forwards
+/// them all.
+const REFUSING_WINTUN: &str = r#"
+use std::ffi::c_void;
+use std::io::Write;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn SetLastError(code: u32);
+}
+
+type Export = unsafe extern "C" fn(usize, usize, usize) -> usize;
+
+fn real(name: &str) -> Export {
+    let path: Vec<u16> = REAL.encode_utf16().chain([0]).collect();
+    unsafe {
+        let export = GetProcAddress(LoadLibraryW(path.as_ptr()), name.as_ptr());
+        std::mem::transmute::<*mut c_void, Export>(export)
+    }
+}
+
+macro_rules! forward {
+    ($($name:ident)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(a: usize, b: usize, c: usize) -> usize {
+            unsafe { real(concat!(stringify!($name), "\0"))(a, b, c) }
+        }
+    )*};
+}
+
+forward! {
+    WintunAllocateSendPacket WintunCloseAdapter WintunDeleteDriver WintunEndSession
+    WintunGetAdapterLUID WintunGetReadWaitEvent WintunGetRunningDriverVersion WintunOpenAdapter
+    WintunReceivePacket WintunReleaseReceivePacket WintunSendPacket WintunSetLogger
+}
+
+// Kept in a file: each create loads this DLL anew.
+fn note(log: &str, line: &str) -> usize {
+    let before = std::fs::read_to_string(log).unwrap_or_default().lines().count();
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+    writeln!(log, "{line}").unwrap();
+    before
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn WintunStartSession(adapter: usize, capacity: usize) -> usize {
+    unsafe {
+        let code = session_refusal(note(&format!("{LOG}.sessions"), "session"));
+        if code != 0 {
+            SetLastError(code);
+            return 0;
+        }
+        real("WintunStartSession\0")(adapter, capacity, 0)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn WintunCreateAdapter(name: *const u16, kind: usize, guid: usize) -> usize {
+    unsafe {
+        let length = (0..).take_while(|&at| *name.add(at) != 0).count();
+        let text = String::from_utf16(std::slice::from_raw_parts(name, length)).unwrap();
+        let asked = if guid == 0 { "system" } else { "requested" };
+        let code = refusal(note(LOG, &format!("{text} {asked}")), &text, guid != 0);
+        if code != 0 {
+            SetLastError(code);
+            return 0;
+        }
+        real("WintunCreateAdapter\0")(name as usize, kind, guid)
+    }
+}
+"#;
+
+/// A `wintun.dll` that refuses some creations and hands every other call to the real one.
+struct RefusingWintun(std::path::PathBuf);
+
+impl RefusingWintun {
+    /// `refusal` is the body of `fn(call: usize, name: &str, requested: bool) -> u32`: the error
+    /// for the `call`th creation, or 0 to let it through. `requested` tells whether it names a GUID.
+    /// `session_refusal` is the same for the `call`th session.
+    fn build(test: &str, refusal: &str, session_refusal: &str) -> Self {
+        let dir = std::env::current_exe().unwrap().with_file_name(test);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("wintun_real.dll");
+        std::fs::copy(DLL, &real).unwrap();
+        let shim = Self(dir.join("wintun.dll"));
+        let source = dir.join("shim.rs");
+        let (real, log) = (real.to_str().unwrap(), shim.log());
+        std::fs::write(
+            &source,
+            format!(
+                "{REFUSING_WINTUN}\nconst REAL: &str = {real:?};\nconst LOG: &str = {log:?};\n\
+                 #[allow(unused_variables)]\n\
+                 fn refusal(call: usize, name: &str, requested: bool) -> u32 {{ {refusal} }}\n\
+                 #[allow(unused_variables)]\n\
+                 fn session_refusal(call: usize) -> u32 {{ {session_refusal} }}\n"
+            ),
+        )
+        .unwrap();
+        let rustc = Command::new("rustc")
+            .args(["--edition", "2024", "--crate-type", "cdylib", "-o"])
+            .arg(&shim.0)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(rustc.success());
+        shim
+    }
+
+    /// `None` in the test's own process, once the same test has passed in a child: wintun refuses
+    /// to work beside a second copy of itself in one process, and the shim keeps its copy loaded.
+    fn in_child(test: &str, refusal: &str) -> Option<Self> {
+        Self::in_child_with_sessions(test, refusal, "0")
+    }
+
+    fn in_child_with_sessions(test: &str, refusal: &str, session_refusal: &str) -> Option<Self> {
+        const SHIM: &str = "CONCORD_TEST_WINTUN_SHIM";
+        if let Some(shim) = std::env::var_os(SHIM) {
+            return Some(Self(shim.into()));
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "--exact", test])
+            .env(SHIM, Self::build(test, refusal, session_refusal).0)
+            .status()
+            .unwrap();
+        assert!(child.success());
+        None
+    }
+
+    fn log(&self) -> std::path::PathBuf {
+        self.0.with_file_name("creations.log")
+    }
+
+    fn create(&self, device: Option<&str>) -> std::io::Result<TunDevice> {
+        TunDevice::create(&TunOptions {
+            device: device.map(str::to_owned),
+            inet4_address: Prefix::new([198, 18, 243, 1].into(), 30)
+                .into_iter()
+                .collect(),
+            wintun_path: Some(self.0.clone()),
+            ..TunOptions::default()
+        })
+    }
+
+    /// Each creation asked for so far, as `name requested` or `name system`.
+    fn creations(&self) -> Vec<String> {
+        std::fs::read_to_string(self.log())
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights and creates a wintun adapter"]
+async fn an_unnamed_adapter_that_cannot_be_created_takes_the_next_name() {
+    let Some(wintun) = RefusingWintun::in_child(
+        "an_unnamed_adapter_that_cannot_be_created_takes_the_next_name",
+        r#"if name == "tun0" { 5 } else { 0 }"#,
+    ) else {
+        return;
+    };
+    let device = wintun.create(None).unwrap();
+    assert_eq!(device.name(), "tun1");
+    assert_eq!(guid_on("tun1"), "28e250a9-5b51-79a3-c81a-ddbd57e6205d");
+}
+
+const REFUSED: &str = "concord-wintun-refused";
+const REFUSED_GUID: &str = "70462072-9701-3386-f9e4-3e03af6fe77a";
+
+#[tokio::test]
+#[ignore = "needs administrator rights and creates a wintun adapter"]
+async fn a_named_adapter_whose_guid_fails_is_created_under_a_system_guid() {
+    let Some(wintun) = RefusingWintun::in_child(
+        "a_named_adapter_whose_guid_fails_is_created_under_a_system_guid",
+        "if requested { 2 } else { 0 }",
+    ) else {
+        return;
+    };
+    let device = wintun.create(Some(REFUSED)).unwrap();
+    assert_eq!(device.name(), REFUSED);
+    let guid = guid_on(REFUSED);
+    assert!(!guid.is_empty() && guid != REFUSED_GUID, "{guid}");
+    assert_eq!(
+        wintun.creations(),
+        [format!("{REFUSED} requested"), format!("{REFUSED} system")]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights and creates a wintun adapter"]
+async fn a_named_adapter_that_fails_both_ways_reports_both_and_can_start_again() {
+    let Some(wintun) = RefusingWintun::in_child(
+        "a_named_adapter_that_fails_both_ways_reports_both_and_can_start_again",
+        "if call < 2 { 2 } else { 0 }",
+    ) else {
+        return;
+    };
+    let error = wintun.create(Some(REFUSED)).err().unwrap().to_string();
+    assert_eq!(error.matches("(os error 2)").count(), 2, "{error}");
+    assert_eq!(
+        wintun.creations(),
+        [format!("{REFUSED} requested"), format!("{REFUSED} system")]
+    );
+    let device = wintun.create(Some(REFUSED)).unwrap();
+    assert_eq!(device.name(), REFUSED);
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights"]
+async fn a_guid_another_adapter_holds_is_not_traded_for_a_system_one() {
+    let Some(wintun) = RefusingWintun::in_child(
+        "a_guid_another_adapter_holds_is_not_traded_for_a_system_one",
+        "0x8007_00B7",
+    ) else {
+        return;
+    };
+    let error = wintun.create(Some(REFUSED)).err().unwrap().to_string();
+    assert!(error.contains("os error -2147024713"), "{error}");
+    assert_eq!(wintun.creations(), vec![format!("{REFUSED} requested"); 5]);
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights"]
+async fn a_held_guid_that_then_fails_otherwise_is_not_traded_either() {
+    let Some(wintun) = RefusingWintun::in_child(
+        "a_held_guid_that_then_fails_otherwise_is_not_traded_either",
+        "if call == 0 { 0x8007_00B7 } else { 2 }",
+    ) else {
+        return;
+    };
+    let error = wintun.create(Some(REFUSED)).err().unwrap().to_string();
+    assert!(error.contains("(os error 2)"), "{error}");
+    assert_eq!(wintun.creations(), vec![format!("{REFUSED} requested"); 2]);
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights and creates a wintun adapter"]
+async fn an_adapter_that_fails_after_its_creation_is_removed_and_can_start_again() {
+    let Some(wintun) = RefusingWintun::in_child_with_sessions(
+        "an_adapter_that_fails_after_its_creation_is_removed_and_can_start_again",
+        "0",
+        "if call == 0 { 8 } else { 0 }",
+    ) else {
+        return;
+    };
+    let error = wintun.create(Some(REFUSED)).err().unwrap().to_string();
+    assert!(error.starts_with("start the session: "), "{error}");
+    assert_eq!(wintun.creations(), [format!("{REFUSED} requested")]);
+    assert_eq!(guid_on(REFUSED), "");
+    let _device = wintun.create(Some(REFUSED)).unwrap();
+    assert_eq!(guid_on(REFUSED), REFUSED_GUID);
+}
+
+/// Keeps the text of every `error` event, FlClash's default level.
+#[derive(Clone, Default)]
+struct Errors(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Errors {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::ERROR
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{value:?}");
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        lock(&self.0).push(text.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Kills a process that holds an adapter, then points the device instance it leaves behind at a
+/// service that does not exist, so that wintun waits for it in vain.
+fn leave_a_broken_instance(name: &str, guid: &str) {
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", BROKEN_INSTANCE_TEST])
+        .env(HOLD, "1")
+        .spawn()
+        .unwrap();
+    let ready = (0..60).any(|_| {
+        std::thread::sleep(SETTLE);
+        guid_on(name) == guid
+    });
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(ready, "the holder never created {name}");
+    let instance = format!(
+        r"HKLM\SYSTEM\CurrentControlSet\Enum\SWD\Wintun\{{{}}}",
+        guid.to_uppercase()
+    );
+    let broken = Command::new("reg")
+        .args([
+            "add",
+            &instance,
+            "/v",
+            "Service",
+            "/d",
+            "concord-none",
+            "/f",
+        ])
+        .status()
+        .unwrap();
+    assert!(broken.success());
+}
+
+const HOLD: &str = "CONCORD_TEST_WINTUN_HOLD";
+const BROKEN_INSTANCE_TEST: &str =
+    "a_broken_device_instance_is_passed_over_with_a_system_guid_and_its_status_logged";
+
+#[tokio::test]
+#[ignore = "needs administrator rights, creates a wintun adapter and waits 15 seconds for it"]
+async fn a_broken_device_instance_is_passed_over_with_a_system_guid_and_its_status_logged() {
+    let options = TunOptions {
+        device: Some(REFUSED.to_owned()),
+        inet4_address: Prefix::new([198, 18, 243, 1].into(), 30)
+            .into_iter()
+            .collect(),
+        ..TunOptions::default()
+    };
+    if std::env::var_os(HOLD).is_some() {
+        let _device = TunDevice::create(&options).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    leave_a_broken_instance(REFUSED, REFUSED_GUID);
+    let errors = Errors::default();
+    let _logged = tracing::subscriber::set_default(errors.clone());
+    let device = TunDevice::create(&options).unwrap();
+    assert_eq!(device.name(), REFUSED);
+    let guid = guid_on(REFUSED);
+    assert!(!guid.is_empty() && guid != REFUSED_GUID, "{guid}");
+    let errors = lock(&errors.0);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("ntstatus: 0xC0000034")),
+        "{errors:?}"
+    );
+}
+
 const LIMIT: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_millis(500);
 const PROBE: &[u8] = b"concord-wintun-read-probe";

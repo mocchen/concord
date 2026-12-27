@@ -1,25 +1,24 @@
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use concord_download::FetchErrorKind;
-use concord_group::{Outbounds, ProviderError, ProxyProvider};
-use concord_rules::{Behavior, Format};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use concord_group::{
+    DelayTarget, NodeStateView, NodeView, Outbounds, ProviderError, ProxyProvider,
+};
+use concord_rules::Format;
 
 use super::Engine;
 use crate::error::{BoxError, Failure, ResourceError};
 use crate::resources::{RuleProvider, RuleProviders, behavior_of};
-use crate::views::{ProviderView, SubscriptionInfo};
+use crate::views::{ProviderHolds, ProviderView};
 
 /// The proxy and rule providers of the config in force.
 pub struct Providers<'a> {
     pub(super) engine: &'a Engine,
 }
 
-impl Providers<'_> {
+impl<'a> Providers<'a> {
     fn rule_providers(&self) -> Option<Arc<RuleProviders>> {
-        self.engine.shared.rule_providers.load_full()
+        self.engine.resources.rule_providers()
     }
 
     fn outbounds(&self) -> Option<Arc<Outbounds>> {
@@ -56,6 +55,18 @@ impl Providers<'_> {
         provider
             .is_external()
             .then(|| proxy_provider_view(&provider))
+    }
+
+    pub fn listed_proxy(&self, name: &str) -> Option<ListedProxyProvider<'a>> {
+        let outbounds = self.outbounds()?;
+        let provider = outbounds.provider(name)?;
+        provider.is_external().then(|| ListedProxyProvider {
+            providers: Providers {
+                engine: self.engine,
+            },
+            outbounds,
+            provider,
+        })
     }
 
     /// The rule provider of the name, else the proxy provider.
@@ -156,32 +167,58 @@ impl Providers<'_> {
     }
 }
 
-fn time_text(at: Option<SystemTime>) -> String {
-    at.and_then(|at| OffsetDateTime::from(at).format(&Rfc3339).ok())
-        .unwrap_or_else(|| "0001-01-01T00:00:00Z".to_string())
+/// A listed proxy provider, held with the config that listed it: what is asked of it reaches
+/// this provider, whatever a reload has since put under its name.
+pub struct ListedProxyProvider<'a> {
+    providers: Providers<'a>,
+    outbounds: Arc<Outbounds>,
+    provider: Arc<ProxyProvider>,
+}
+
+impl ListedProxyProvider<'_> {
+    pub fn view(&self) -> ProviderView {
+        proxy_provider_view(&self.provider)
+    }
+
+    pub fn members(&self) -> Vec<(NodeView, NodeStateView)> {
+        self.outbounds.provider_members(self.provider.name())
+    }
+
+    pub fn member(&self, name: &str) -> Option<(NodeView, NodeStateView)> {
+        self.outbounds.provider_member(self.provider.name(), name)
+    }
+
+    pub fn target(&self, name: &str) -> Option<DelayTarget> {
+        self.outbounds.provider_target(self.provider.name(), name)
+    }
+
+    pub async fn update(&self) -> Result<(), Failure> {
+        let updated = self.provider.update().await;
+        updated.map_err(|err| proxy_update_failure(self.provider.name(), err))?;
+        self.providers.refresh_route();
+        Ok(())
+    }
+
+    pub async fn health_check(&self) {
+        self.provider.health_check(&self.outbounds).await;
+    }
 }
 
 fn proxy_provider_view(provider: &ProxyProvider) -> ProviderView {
     ProviderView {
         name: provider.name().to_string(),
-        kind: "Proxy",
-        vehicle_type: provider.vehicle_type().as_str(),
+        vehicle: provider.vehicle_type(),
         count: provider.count(),
         path: provider.path(),
-        update_at: time_text(provider.updated_at()),
-        subscription_info: provider.subscription_info().map(|info| SubscriptionInfo {
-            upload: info.upload,
-            download: info.download,
-            total: info.total,
-            expire: info.expire,
-        }),
-        test_url: provider
-            .health_check_url()
-            .map_or("", |url| &**url)
-            .to_owned(),
-        expected_status: provider.expected_text().to_string(),
-        behavior: "",
-        format: "",
+        updated_at: provider.updated_at(),
+        holds: ProviderHolds::Proxies {
+            subscription: provider.subscription_info(),
+            test_url: provider
+                .health_check_url()
+                .map_or("", |url| &**url)
+                .to_owned(),
+            expected_status: provider.expected_text().to_string(),
+        },
     }
 }
 
@@ -192,16 +229,11 @@ fn rule_provider_view(provider: &RuleProvider) -> ProviderView {
     let format = provider.def.format.map(Format::from).or(set.format());
     ProviderView {
         name: provider.def.name.clone(),
-        kind: "Rule",
-        vehicle_type: provider.vehicle(),
+        vehicle: provider.vehicle(),
         count: set.count(),
         path: provider.path_text(),
-        update_at: time_text(provider.updated_at()),
-        subscription_info: None,
-        test_url: String::new(),
-        expected_status: String::new(),
-        behavior: behavior.map_or("", Behavior::name),
-        format: format.map_or("", Format::name),
+        updated_at: provider.updated_at(),
+        holds: ProviderHolds::Rules { behavior, format },
     }
 }
 
@@ -340,15 +372,15 @@ mod tests {
             RuleProviders::new(
                 defs,
                 &store,
-                &engine.shared.geo,
+                engine.resources.geo(),
                 home,
                 fetcher.clone(),
                 Arc::new(NullSink),
-                engine.shared.route.clone(),
+                engine.env.route.clone(),
             )
             .unwrap(),
         );
-        engine.shared.rule_providers.store(Some(providers));
+        engine.resources.take_rule_providers(providers);
 
         // 1. Cancel `Providers::update` while awaiting fetch inside claim.
         {

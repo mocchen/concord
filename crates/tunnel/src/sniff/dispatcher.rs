@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use concord_common::addr::unmap;
 use concord_common::sync::lock;
 use concord_common::{DnsMode, Host};
 use tokio::io::{AsyncRead, ReadBuf};
@@ -145,13 +146,6 @@ pub(super) struct Policy {
     skip_dst: Vec<Arc<dyn IpMatch>>,
     force_dns_mapping: bool,
     parse_pure_ip: bool,
-}
-
-fn unmap(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
 }
 
 impl Policy {
@@ -381,7 +375,8 @@ impl Dispatcher {
         let (host, override_dest) = match self.sniff_domain(stream, head, candidates).await {
             Ok(found) => found,
             Err(err) => {
-                if !force {
+                // Says nothing of what the address serves, as a browser's speculative connection.
+                if !force && err != SniffError::Closed {
                     self.skip_list().record_failure(dst);
                 }
                 tracing::debug!(?dst, %err, "[Sniffer] all sniffing failed");
@@ -522,6 +517,7 @@ async fn peek<S: AsyncRead + Unpin>(
     head.truncate(filled);
     match open {
         Ok(open) if filled >= want => Ok(open),
+        Ok(_) if filled == 0 => Err(SniffError::Closed),
         _ => Err(SniffError::Read),
     }
 }

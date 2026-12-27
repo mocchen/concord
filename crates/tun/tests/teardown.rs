@@ -22,7 +22,7 @@ const RULES: std::ops::RangeInclusive<u32> = 9000..=9010;
 struct Exclusions(Mutex<Vec<&'static str>>);
 
 impl SelfExclusion for Exclusions {
-    fn exclude(&self, device: &str) {
+    fn exclude(&self, device: &str, _output_mark: Option<u32>) {
         assert_eq!(device, NAME);
         lock(&self.0).push("exclude");
     }
@@ -50,6 +50,7 @@ fn start(options: &TunOptions) -> (Starting, Arc<Exclusions>) {
         dns: None,
         congestion: Congestion::Cubic,
         exclusion: Some(Arc::clone(&exclusions) as Arc<dyn SelfExclusion>),
+        address_sets: None,
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     (
@@ -292,6 +293,7 @@ async fn a_conflicting_route_in_the_private_table_fails_start_and_stays_intact()
         .err()
         .expect("route conflict must fail start");
     assert_eq!(err.step, StartStep::Routes);
+    assert_eq!(err.kind, std::io::ErrorKind::AlreadyExists);
     assert!(
         err.detail.contains("File exists") || err.detail.contains("os error 17"),
         "unexpected route conflict detail: {}",
@@ -309,4 +311,23 @@ async fn a_conflicting_route_in_the_private_table_fails_start_and_stays_intact()
     ]);
     assert!(ok);
     closed_clean(&exclusions, "after route conflict rollback");
+}
+
+#[tokio::test]
+#[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+async fn an_idle_device_deleted_from_outside_ends_the_stack() {
+    let (starting, exclusions) = start(&options());
+    let finished = starting.finished();
+    let runner = starting.wait().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!runner.is_finished());
+    assert!(ip(&["link", "del", NAME]).0);
+    let mut exit = runner.stack_exit();
+    timeout(Duration::from_secs(5), exit.wait())
+        .await
+        .expect("the stack still waits on a device that is gone");
+    assert!(runner.is_finished());
+    runner.stop().await;
+    ended(finished).await;
+    closed_clean(&exclusions, "deleted from outside");
 }

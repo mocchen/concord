@@ -23,14 +23,18 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/hostinfo"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/ipn/store/mem"
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/tsnet"
-	"github.com/metacubex/tailscale/util/dnsname"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/ipn/store/mem"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/tsnet"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/wgengine/router"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -41,14 +45,14 @@ type nodeConfig struct {
 	StateDir               string `json:"state_dir"`
 	Ephemeral              bool   `json:"ephemeral"`
 	StateInMemory          bool   `json:"state_in_memory"`
-	AcceptRoutes           *bool  `json:"accept_routes"`
+	AcceptRoutes           bool   `json:"accept_routes"`
 	ExitNode               string `json:"exit_node"`
-	ExitNodeAllowLANAccess *bool  `json:"exit_node_allow_lan_access"`
+	ExitNodeAllowLANAccess bool   `json:"exit_node_allow_lan_access"`
 	// ExtraRootCAs are DER certificates Concord trusts beyond the system's, as mihomo passes
 	// its custom certificates.
 	ExtraRootCAs [][]byte `json:"extra_root_cas"`
-	// Via sends the node's own traffic through Concord, which dials it through the node's
-	// dialer-proxy.
+	// Via sends the node's own TCP through Concord, which dials it through the node's
+	// dialer-proxy. Its UDP sockets stay the device's own.
 	Via bool `json:"via"`
 }
 
@@ -170,35 +174,46 @@ func (n *node) control(datagram bool) func(network, address string, c syscall.Ra
 	}
 }
 
-func (n *node) listenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+// socketControl prepares the sockets tailscale opens itself, such as the port mapper's.
+func (n *node) socketControl(network, address string, c syscall.RawConn) error {
+	return n.control(!strings.HasPrefix(network, "tcp"))(network, address, c)
+}
+
+func (n *node) listenPacket(ctx context.Context, network, address string) (nettype.PacketConn, error) {
 	lc := net.ListenConfig{Control: n.control(true)}
-	return lc.ListenPacket(ctx, network, address)
+	pc, err := lc.ListenPacket(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}
+
+// hostDialer is a dial function in the shape tsnet takes its dialer in; tailscale only dials
+// TCP through it.
+type hostDialer func(ctx context.Context, network, address string) (net.Conn, error)
+
+func (d hostDialer) DialContext(ctx context.Context, network string, to M.Socksaddr) (net.Conn, error) {
+	return d(ctx, network, to.String())
+}
+
+func (hostDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.ErrUnsupported
 }
 
 func (n *node) prefs() *ipn.MaskedPrefs {
-	var mp ipn.MaskedPrefs
-	changed := false
-	if n.cfg.AcceptRoutes != nil {
-		mp.RouteAll = *n.cfg.AcceptRoutes
-		mp.RouteAllSet = true
-		changed = true
-	}
+	mp := &ipn.MaskedPrefs{RouteAllSet: true}
+	mp.RouteAll = n.cfg.AcceptRoutes
 	if exit := n.wantedExitNode(); exit != "" {
 		if auto, ok := ipn.ParseAutoExitNodeString(exit); ok {
 			mp.AutoExitNode = auto
 			mp.AutoExitNodeSet = true
-			changed = true
 		}
 	}
-	if n.cfg.ExitNodeAllowLANAccess != nil && !n.exitNodeByIP() {
-		mp.ExitNodeAllowLANAccess = *n.cfg.ExitNodeAllowLANAccess
+	if !n.exitNodeByIP() {
+		mp.ExitNodeAllowLANAccess = n.cfg.ExitNodeAllowLANAccess
 		mp.ExitNodeAllowLANAccessSet = true
-		changed = true
 	}
-	if !changed {
-		return nil
-	}
-	return &mp
+	return mp
 }
 
 // wantedExitNode is the last exit node set on the running node, else the configured one.
@@ -265,11 +280,8 @@ func (b serverBackend) setExitNodeIP(ctx context.Context, exitNode string) error
 	if err != nil {
 		return err
 	}
-	mp := &ipn.MaskedPrefs{ExitNodeIPSet: true}
-	if n.cfg.ExitNodeAllowLANAccess != nil {
-		mp.ExitNodeAllowLANAccess = *n.cfg.ExitNodeAllowLANAccess
-		mp.ExitNodeAllowLANAccessSet = true
-	}
+	mp := &ipn.MaskedPrefs{ExitNodeIPSet: true, ExitNodeAllowLANAccessSet: true}
+	mp.ExitNodeAllowLANAccess = n.cfg.ExitNodeAllowLANAccess
 	if err := mp.SetExitNodeIP(exitNode, status); err != nil {
 		return err
 	}
@@ -320,7 +332,7 @@ func rootCAs(ders [][]byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// dnsTimeout is Concord's for a query through the node (proxy::tailscale::tunnel::DNS_TIMEOUT).
+// dnsTimeout is Concord's for a query through the node (mesh::tunnel::DNS_TIMEOUT).
 const dnsTimeout = 5 * time.Second
 
 type addrsEvent struct {
@@ -411,21 +423,16 @@ func (n *node) run() {
 		n.emit(C.CTS_EVENT_FAILED, "start: "+err.Error())
 		return
 	}
-	if mp := n.prefs(); mp != nil {
-		lc, err := n.server.LocalClient()
-		if err == nil {
-			ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
-			_, err = lc.EditPrefs(ctx, mp)
-			cancel()
-		}
-		if err != nil {
-			n.emit(C.CTS_EVENT_FAILED, "prefs: "+err.Error())
-			return
-		}
-	}
 	lc, err := n.server.LocalClient()
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "local client: "+err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+	_, err = lc.EditPrefs(ctx, n.prefs())
+	cancel()
+	if err != nil {
+		n.emit(C.CTS_EVENT_FAILED, "prefs: "+err.Error())
 		return
 	}
 	watcher, err := lc.WatchIPNBus(n.ctx, ipn.NotifyInitialState|ipn.NotifyPeerChanges)
@@ -536,25 +543,29 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		return refuse("allocating RX ring failed", why, whyLen)
 	}
 	n.via = newVia(cb, g)
-	dial, listenPacket := n.dial, n.listenPacket
+	dial := n.dial
+	var portMapDial func(context.Context, string, string) (net.Conn, error)
 	if cfg.Via {
-		dial, listenPacket = n.via.dial, n.via.listenPacket
+		dial, portMapDial = n.via.dial, n.dial
 	}
 	n.logins = n.newLogins()
 	n.server = &tsnet.Server{
-		HostLogin:            true,
-		Dir:                  cfg.StateDir,
-		Hostname:             resolveHostname(cfg.Hostname),
-		AuthKey:              cfg.AuthKey,
-		ControlURL:           cfg.ControlURL,
-		Ephemeral:            cfg.Ephemeral,
-		Tun:                  n.tun,
-		SystemDialer:         dial,
-		SystemPacketListener: listenPacket,
-		TailnetDial:          n.via.dialTailnet,
-		WithholdAuthKey:      n.withholdAuthKey,
-		ExtraRootCAs:         roots,
-		LookupHook:           n.lookupAddrs,
+		HostLogin:        true,
+		Dir:              cfg.StateDir,
+		Hostname:         resolveHostname(cfg.Hostname),
+		AuthKey:          cfg.AuthKey,
+		ControlURL:       cfg.ControlURL,
+		Ephemeral:        cfg.Ephemeral,
+		Tun:              n.tun,
+		Router:           router.NewFake(logger.Discard),
+		Dialer:           hostDialer(dial),
+		ControlFunc:      n.socketControl,
+		ListenPacketFunc: n.listenPacket,
+		PortMapDialer:    portMapDial,
+		TailnetDial:      n.via.dialTailnet,
+		WithholdAuthKey:  n.withholdAuthKey,
+		ExtraRootCAs:     roots,
+		LookupHook:       n.lookupAddrs,
 		UserLogf: func(format string, args ...any) {
 			n.emit(C.CTS_EVENT_LOG, fmt.Sprintf(format, args...))
 		},

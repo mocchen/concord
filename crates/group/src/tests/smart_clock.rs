@@ -40,7 +40,8 @@ fn fail(rig: &Rig, node: &str, times: usize, elapsed: Duration) {
     let chain: Vec<Arc<str>> = vec![Arc::from(node), Arc::from("s")];
     let err = io::Error::new(io::ErrorKind::TimedOut, "i/o timeout");
     for _ in 0..times {
-        rig.out.smart_dial_failed(&chain, None, &err, elapsed, true);
+        rig.out
+            .smart_dial_failed(rig.out.network_epoch(), &chain, None, &err, elapsed, true);
     }
 }
 
@@ -191,7 +192,7 @@ async fn a_confirmed_slow_dial_moves_the_default_once_in_each_direction_without_
     let (rig, stop) = started(&smart(""), &[("a", 20), ("b", 60)]).await;
     let before = rig.moved.count();
     for host in ["x.org", "y.org"] {
-        let Resolved::Route { chain, .. } =
+        let Resolved::Route(Route { chain, .. }) =
             rig.out.resolve("s", &Rig::flow(host), None, Touch::Yes)
         else {
             panic!("no route");

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use concord_common::{Outbound, OutboundInfo};
+use concord_config::members::Candidate;
 
 use crate::group::Group;
 use crate::health::NodeHealth;
@@ -75,6 +76,16 @@ impl Item {
     }
 }
 
+impl Candidate for Item {
+    fn name(&self) -> &str {
+        Item::name(self)
+    }
+
+    fn type_name(&self) -> &str {
+        Item::type_name(self)
+    }
+}
+
 #[derive(Clone)]
 pub enum Node {
     Leaf(Arc<Leaf>),
@@ -82,6 +93,13 @@ pub enum Node {
 }
 
 impl Node {
+    pub(crate) fn only_direct(&self) -> bool {
+        match self {
+            Node::Leaf(leaf) => leaf.info().kind.is_direct(),
+            Node::Group(group) => group.only_direct(),
+        }
+    }
+
     pub fn name(&self) -> &Arc<str> {
         match self {
             Node::Leaf(leaf) => leaf.name(),

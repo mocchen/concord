@@ -1,4 +1,5 @@
 use bytes::{Buf, Bytes};
+use concord_common::H2WindowLimit;
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
 use h2::client::ResponseFuture;
@@ -14,15 +15,16 @@ use tokio::time::{Instant, Sleep, sleep, sleep_until};
 use crate::ended::Ended;
 
 mod checked;
+mod conn;
 mod drive;
 mod opening;
 mod slot;
 pub use checked::checked_handshake;
+pub use conn::H2Conn;
 pub(crate) use drive::spawn_checked_connection;
 pub use drive::{Activity, spawn_handshake};
-pub(crate) use slot::{ClientSlot, SafeSender, StreamGuard, reserve_stream};
-#[cfg(test)]
-use slot::{Live, sender_max_streams};
+pub(crate) use slot::ClientSlot;
+pub use slot::{StreamGuard, reserve_stream};
 
 /// Least and most padding of the empty END_STREAM DATA frame ahead of the reset, as Chromium's
 /// `SpdySession::EnqueueResetStreamFrame` picks it.
@@ -53,11 +55,36 @@ pub fn h2_io_error(err: h2::Error) -> io::Error {
     io::Error::new(kind, err)
 }
 
-pub fn client_builder() -> h2::client::Builder {
+/// The stream and connection windows a client advertises under `limit`.
+pub(crate) fn windows_within(
+    stream: u32,
+    connection: u32,
+    limit: Option<H2WindowLimit>,
+) -> (u32, u32) {
+    match limit {
+        Some(limit) => (
+            stream.min(limit.stream()),
+            connection.min(limit.connection()),
+        ),
+        None => (stream, connection),
+    }
+}
+
+pub fn client_builder_within(limit: Option<H2WindowLimit>) -> h2::client::Builder {
+    client_builder_with(0, limit)
+}
+
+/// As [`client_builder_within`], for a chosen stream window; 0 is the default one.
+pub(crate) fn client_builder_with(
+    stream: u32,
+    limit: Option<H2WindowLimit>,
+) -> h2::client::Builder {
+    let stream = if stream == 0 { STREAM_WINDOW } else { stream };
+    let (stream, connection) = windows_within(stream, CONN_WINDOW, limit);
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(STREAM_WINDOW)
-        .initial_connection_window_size(CONN_WINDOW)
+        .initial_window_size(stream)
+        .initial_connection_window_size(connection)
         .max_frame_size(MAX_FRAME_SIZE)
         .max_header_list_size(MAX_HEADER_LIST_SIZE)
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS)

@@ -29,7 +29,16 @@ impl Opt {
 /// depends on directly.
 const LAYERS: &[(&str, Opt, &[&str])] = &[
     ("concord-common", Opt::Speed, &[]),
-    ("concord-config", Opt::Size, &["concord-common"]),
+    (
+        "concord-config",
+        Opt::Size,
+        &["concord-common", "concord-proto"],
+    ),
+    (
+        "concord-compose",
+        Opt::Inherit,
+        &["concord-common", "concord-config"],
+    ),
     (
         "concord-rules",
         Opt::Size,
@@ -182,36 +191,68 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         &[
             "concord-api",
             "concord-common",
+            "concord-net",
             "concord-platform",
             "concord-proto",
         ],
     ),
     (
+        "concord-message",
+        Opt::Inherit,
+        &["concord-common", "concord-proto"],
+    ),
+    (
         "concord-rpc",
         Opt::Inherit,
-        &["concord-api", "concord-common", "concord-proto"],
+        &["concord-api", "concord-message", "concord-proto"],
     ),
     (
         "concord-ipc",
         Opt::Inherit,
-        &["concord-rpc", "concord-proto"],
+        &["concord-message", "concord-proto"],
     ),
     (
         "concord-ffi",
         Opt::Inherit,
-        &["concord-api", "concord-common", "concord-rpc"],
+        &[
+            "concord-api",
+            "concord-common",
+            "concord-ipc",
+            "concord-message",
+            "concord-platform",
+            "concord-rpc",
+        ],
+    ),
+    (
+        "concord-embed",
+        Opt::Inherit,
+        &[
+            "concord-api",
+            "concord-controller",
+            "concord-engine",
+            "concord-ffi",
+            "concord-platform",
+            "concord-rpc",
+        ],
     ),
     ("concord-test-support", Opt::Inherit, &[]),
 ];
 
-const BINS: &[&str] = &["concord-desktop", "concord-android"];
+const BINS: &[&str] = &[
+    "concord-desktop",
+    "concord-android",
+    "concord-ios",
+    "concord-ohos",
+];
 
 /// Third-party packages a crate must not reach through its normal dependencies,
 /// resolved for that crate alone so features other crates turn on do not hide it.
 const FORBIDDEN: &[(&str, &[&str])] = &[
-    // The parser and the rule compiler stay synchronous: `concord-common`'s `io`
-    // feature is what keeps tokio out, and a workspace build unifies it away.
+    // The parser, what makes a profile and the rule compiler stay synchronous:
+    // `concord-common`'s `io` feature is what keeps tokio out, and a workspace build unifies it
+    // away.
     ("concord-config", &["tokio"]),
+    ("concord-compose", &["tokio"]),
     ("concord-rules", &["tokio"]),
 ];
 

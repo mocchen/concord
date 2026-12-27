@@ -1,22 +1,23 @@
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::FlowMeta;
 use concord_common::sync::lock;
 use futures_util::future::{Either, join_all, select};
 
+use super::latency::ranked_delay;
 use super::{Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Settings, SmartState, Stamp};
 use crate::group::{Emptiness, Group, Members, Touch};
-use crate::health::{History, Outcome};
+use crate::health::{Delays, History, Outcome};
 use crate::node::Node;
 use crate::outbounds::Outbounds;
 
 #[cfg(test)]
 std::thread_local! {
     static TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SITE_NAME_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SITE_NAME_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANDIDATES_MID_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -24,11 +25,6 @@ std::thread_local! {
 #[cfg(test)]
 pub(crate) fn take_table_builds() -> usize {
     TABLE_BUILDS.with(|builds| builds.replace(0))
-}
-
-#[cfg(test)]
-pub(super) fn take_site_name_lookups() -> usize {
-    SITE_NAME_LOOKUPS.with(|lookups| lookups.replace(0))
 }
 
 #[cfg(test)]
@@ -48,17 +44,27 @@ fn fire_candidates_mid_scan() {
 pub(super) struct Probe {
     ms: Option<u16>,
     base: f64,
+    median: f64,
     ambiguous: bool,
 }
 
-fn scores(members: &Members, delay: impl Fn(usize, &Node) -> Option<u16>) -> Arc<[Probe]> {
+fn scores(
+    members: &Members,
+    tolerance: u16,
+    delays: impl Fn(usize, &Node) -> Option<Delays>,
+) -> Arc<[Probe]> {
     let unique = members.has_unique_names();
     let mut probes: Vec<Probe> = Vec::with_capacity(members.nodes().len());
     for (index, node) in members.nodes().iter().enumerate() {
-        let ms = delay(index, node);
+        let delays = delays(index, node);
         let mut probe = Probe {
-            ms,
-            base: ms.map_or(0.0, |delay| f64::from(delay) / members.factor(index)),
+            ms: delays.map(|delays| delays.median),
+            base: delays.map_or(0.0, |delays| {
+                f64::from(ranked_delay(delays, tolerance)) / members.factor(index)
+            }),
+            median: delays.map_or(0.0, |delays| {
+                f64::from(delays.median) / members.factor(index)
+            }),
             ambiguous: false,
         };
         if !unique
@@ -83,7 +89,14 @@ pub(crate) struct CandidateView<'a> {
 impl<'a> CandidateView<'a> {
     #[cfg(test)]
     pub(crate) fn from_delays(members: &'a Members, delays: &[Option<u16>]) -> CandidateView<'a> {
-        let base_scores = scores(members, |i, _| delays.get(i).copied().flatten());
+        let base_scores = scores(members, 0, |i, _| {
+            let ms = delays.get(i).copied().flatten()?;
+            Some(Delays {
+                median: ms,
+                low_median: ms,
+                third_slowest: ms,
+            })
+        });
         CandidateView {
             members,
             base_scores,
@@ -96,6 +109,11 @@ impl<'a> CandidateView<'a> {
 
     pub fn name(&self, index: usize) -> Option<&'a Arc<str>> {
         self.members.nodes().get(index).map(Node::name)
+    }
+
+    pub fn median_score(&self, index: usize) -> Option<f64> {
+        let probe = self.base_scores.get(index)?;
+        probe.ms.map(|_| probe.median)
     }
 
     pub fn base_score(&self, index: usize) -> Option<f64> {
@@ -137,10 +155,8 @@ impl<'a> CandidateView<'a> {
     }
 }
 
-/// What a smart group holds besides its policy: the state, and the way back to the `Outbounds` that probes run on.
 pub(crate) struct Owner {
     state: Arc<SmartState>,
-    outbounds: OnceLock<Weak<Outbounds>>,
     table: Mutex<Option<Table>>,
 }
 
@@ -170,21 +186,12 @@ impl Owner {
                 },
                 probe_timeout,
             }),
-            outbounds: OnceLock::new(),
             table: Mutex::new(None),
         }
     }
 
-    pub fn bind(&self, outbounds: Weak<Outbounds>) {
-        let _ = self.outbounds.set(outbounds);
-    }
-
     pub fn state(&self) -> &Arc<SmartState> {
         &self.state
-    }
-
-    fn outbounds(&self) -> Option<Arc<Outbounds>> {
-        self.outbounds.get()?.upgrade()
     }
 
     /// The index in `members` of the node a flow to `host` takes; read-only unless `touch` is `Yes`.
@@ -241,13 +248,13 @@ impl Owner {
         }
         #[cfg(test)]
         TABLE_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let base_scores = scores(members, |_index, node| {
-            let delay = node.health().median_delay_for(group.url());
+        let base_scores = scores(members, self.state.settings.tolerance_ms, |_index, node| {
+            let delays = node.health().delays_for(group.url());
             #[cfg(test)]
             if _index == 0 {
                 fire_candidates_mid_scan();
             }
-            delay
+            delays
         });
         let stale_members = slot
             .as_ref()
@@ -271,7 +278,8 @@ pub(crate) fn answered(node: &Node, url: &crate::TestUrl, outcome: Outcome) -> b
     matches!(outcome, Outcome::Millis(_)) && node.health().alive_for(url)
 }
 
-async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> bool {
+/// `None` when the network changed under the test.
+async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> Option<bool> {
     let outcome = outbounds
         .url_test_node(
             node,
@@ -280,8 +288,8 @@ async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> bool {
             group.test_timeout(),
             History::Configured,
         )
-        .await;
-    answered(node, group.url(), outcome)
+        .await?;
+    Some(answered(node, group.url(), outcome))
 }
 
 /// Carries out what the state asked for. A group whose `Outbounds` is gone does nothing.
@@ -289,7 +297,7 @@ pub(crate) fn run(group: &Arc<Group>, actions: Actions) {
     if actions == Actions::default() {
         return;
     }
-    let Some(outbounds) = group.smart().and_then(Owner::outbounds) else {
+    let Some(outbounds) = group.shared().outbounds() else {
         return;
     };
     let shared = group.shared();
@@ -326,16 +334,20 @@ async fn probe_nodes(group: &Arc<Group>, outbounds: &Outbounds, names: &[Arc<str
     let (Some(owner), members) = (group.smart(), group.members()) else {
         return;
     };
-    let epoch = owner.state.epoch();
+    let network = &group.shared().network;
+    let epoch = network.current();
     let nodes: Vec<&Node> = names.iter().filter_map(|name| members.find(name)).collect();
     let answers = join_all(nodes.iter().map(|node| probe(group, outbounds, node))).await;
     let results: Vec<(Arc<str>, bool)> = nodes
         .iter()
         .zip(answers)
-        .map(|(node, ok)| (node.name().clone(), ok))
+        .filter_map(|(node, ok)| Some((node.name().clone(), ok?)))
         .collect();
     group.shared().request_refresh();
-    run(group, owner.state.probed(epoch, Stamp::now(), &results));
+    let probed = network.publish_on(epoch, || owner.state.probe_round(Stamp::now(), &results));
+    if let Some(actions) = probed {
+        run(group, actions);
+    }
 }
 
 async fn arbitrate(group: &Arc<Group>, outbounds: &Outbounds, arbitration: Arbitrate) {
@@ -346,7 +358,7 @@ async fn arbitrate(group: &Arc<Group>, outbounds: &Outbounds, arbitration: Arbit
         let node = members.find(name);
         async move {
             match node {
-                Some(node) => probe(group, outbounds, node).await,
+                Some(node) => probe(group, outbounds, node).await.unwrap_or(false),
                 None => false,
             }
         }
@@ -432,6 +444,29 @@ impl SmartFlow {
     pub fn finish(self, end: FlowEnd) {
         for (group, tap) in self.taps {
             run(&group, tap.finish(end));
+        }
+    }
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::{CandidateView, scores};
+    use crate::group::Members;
+
+    impl<'a> CandidateView<'a> {
+        pub(crate) fn from_health_within(
+            members: &'a Members,
+            health: &[crate::health::NodeHealth],
+            url: &crate::TestUrl,
+            tolerance: u16,
+        ) -> CandidateView<'a> {
+            let base_scores = scores(members, tolerance, |index, _| {
+                health.get(index)?.delays_for(url)
+            });
+            CandidateView {
+                members,
+                base_scores,
+            }
         }
     }
 }

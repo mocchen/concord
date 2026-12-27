@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker};
 use concord_common::sync::lock;
 use concord_proto::StreamPolicy;
 use futures_util::stream::{BoxStream, Stream};
+use tokio::sync::Notify;
 
 /// One step of a subscription as the RPC layer consumes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,11 +25,17 @@ pub type EventStream<E> = BoxStream<'static, Delivery<E>>;
 pub struct Subscription<S, E> {
     pub snapshot: Option<S>,
     pub events: EventStream<E>,
+    /// Notified when the stream wants to be read before its batch window is over.
+    pub due: Arc<Notify>,
 }
 
 impl<S, E> Subscription<S, E> {
     pub fn new(snapshot: Option<S>, events: EventStream<E>) -> Self {
-        Subscription { snapshot, events }
+        Subscription {
+            snapshot,
+            events,
+            due: Arc::default(),
+        }
     }
 }
 
@@ -74,40 +81,43 @@ impl<T> PolicyQueue<T> {
     }
 
     pub fn push(&self, item: T) {
-        let waker = {
-            let mut inner = lock(&self.inner);
-            if inner.closed {
-                return;
-            }
-            match self.policy {
-                StreamPolicy::Latest => {
-                    inner.items.clear();
-                    inner.items.push_back(item);
-                }
-                StreamPolicy::DropOldest => {
-                    if inner.items.len() >= self.capacity {
-                        inner.items.pop_front();
-                        inner.dropped += 1;
-                    }
-                    inner.items.push_back(item);
-                }
-                StreamPolicy::Resync => {
-                    if inner.overflowed {
-                        return;
-                    }
-                    if inner.items.len() >= self.capacity {
-                        inner.overflowed = true;
-                        inner.items.clear();
-                    } else {
-                        inner.items.push_back(item);
-                    }
-                }
-            }
-            inner.waker.take()
-        };
-        if let Some(waker) = waker {
+        if let Some(waker) = self.push_unwoken(item) {
             waker.wake();
         }
+    }
+
+    /// Queues `item` and hands back the consumer's waker instead of waking it.
+    #[must_use]
+    pub(crate) fn push_unwoken(&self, item: T) -> Option<Waker> {
+        let mut inner = lock(&self.inner);
+        if inner.closed {
+            return None;
+        }
+        match self.policy {
+            StreamPolicy::Latest => {
+                inner.items.clear();
+                inner.items.push_back(item);
+            }
+            StreamPolicy::DropOldest => {
+                if inner.items.len() >= self.capacity {
+                    inner.items.pop_front();
+                    inner.dropped += 1;
+                }
+                inner.items.push_back(item);
+            }
+            StreamPolicy::Resync => {
+                if inner.overflowed {
+                    return None;
+                }
+                if inner.items.len() >= self.capacity {
+                    inner.overflowed = true;
+                    inner.items.clear();
+                } else {
+                    inner.items.push_back(item);
+                }
+            }
+        }
+        inner.waker.take()
     }
 
     pub fn close(&self) {
@@ -130,6 +140,9 @@ impl<T> PolicyQueue<T> {
     }
 
     fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<Delivery<T>>> {
+        // A waker's clone and drop are the subscriber's code, and producers take this lock while
+        // holding their own, so both stay outside it.
+        let mut waker = Some(cx.waker().clone());
         let mut inner = lock(&self.inner);
         if inner.overflowed {
             if inner.resync_sent {
@@ -145,7 +158,9 @@ impl<T> PolicyQueue<T> {
         if inner.closed {
             return Poll::Ready(None);
         }
-        inner.waker = Some(cx.waker().clone());
+        std::mem::swap(&mut inner.waker, &mut waker);
+        drop(inner);
+        drop(waker);
         Poll::Pending
     }
 }

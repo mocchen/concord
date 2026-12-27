@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::latency::{Tails, higher};
 use super::node::NodeState;
 use super::site::Site;
 use super::{CandidateView, Settings, Stamp};
@@ -9,12 +10,7 @@ use super::{CandidateView, Settings, Stamp};
 #[cfg(test)]
 std::thread_local! {
     static ROW_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SUMMARIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn take_summaries() -> usize {
-    SUMMARIES.with(|count| count.replace(0))
+    pub(super) static SUMMARIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -44,10 +40,19 @@ fn base_score(
     now: Stamp,
     interval: Duration,
 ) -> Option<(f64, Option<Duration>)> {
-    let base = candidates.base_score(index)?;
-    let floor = state
-        .and_then(|s| s.slow_dials.as_deref())
-        .and_then(|s| s.floor(candidates.learning_id(index), now, interval));
+    let tails = state.map(|s| &s.tails);
+    let members = candidates.learning_id(index);
+    let base = if tails.is_some_and(|t: &Tails| t.outweighs_tests(members)) {
+        candidates.median_score(index)?
+    } else {
+        candidates.base_score(index)?
+    };
+    let floor = higher(
+        state
+            .and_then(|s| s.slow_dials.as_deref())
+            .and_then(|s| s.floor(members, now, interval)),
+        tails.and_then(|t| t.floor(members, now, interval)),
+    );
     if let Some((ms, left)) = floor {
         let adjusted = ms / candidates.factor(index);
         if adjusted > base {
@@ -110,6 +115,50 @@ pub(super) fn is_ejected(
         .is_some_and(|state| state.ejected(now))
 }
 
+/// The least score among the members added, which are neither ejected nor barred, keeping `previous` while it is
+/// within `tolerance` of the best (url-test's hysteresis). With no score anywhere, the first one added.
+struct DefaultRule<'a> {
+    previous: Option<&'a str>,
+    tolerance: f64,
+    first: Option<usize>,
+    best: Option<(usize, f64)>,
+    kept: Option<(usize, Option<f64>)>,
+}
+
+impl<'a> DefaultRule<'a> {
+    fn new(previous: Option<&'a str>, tolerance: f64) -> Self {
+        DefaultRule {
+            previous,
+            tolerance,
+            first: None,
+            best: None,
+            kept: None,
+        }
+    }
+
+    fn add(&mut self, index: usize, name: &str, score: Option<f64>) {
+        self.first.get_or_insert(index);
+        if let Some(score) = score
+            && self.best.is_none_or(|(_, least)| score < least)
+        {
+            self.best = Some((index, score));
+        }
+        if self.kept.is_none() && self.previous == Some(name) {
+            self.kept = Some((index, score));
+        }
+    }
+
+    fn choice(&self) -> Option<usize> {
+        let Some((best, least)) = self.best else {
+            return self.first;
+        };
+        match self.kept {
+            Some((kept, Some(score))) if score <= least + self.tolerance => Some(kept),
+            _ => Some(best),
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single-pass summary keeps all inputs explicit without allocating an intermediate Row buffer"
@@ -126,9 +175,7 @@ pub(super) fn summarize(
 ) -> Summary {
     #[cfg(test)]
     SUMMARIES.with(|count| count.set(count.get() + 1));
-    let mut first_live: Option<usize> = None;
-    let mut best_scored: Option<(usize, f64)> = None;
-    let mut prev_default: Option<(usize, Option<f64>)> = None;
+    let mut default = DefaultRule::new(previous, tolerance);
     let mut soonest: Option<(usize, Duration)> = None;
     let mut top1: Option<(usize, f64)> = None;
     let mut top2: Option<(usize, f64)> = None;
@@ -147,17 +194,9 @@ pub(super) fn summarize(
             }
             continue;
         }
-        first_live.get_or_insert(index);
         let (score, fixed) = score(candidates, index, state, now, half_life);
         stable &= fixed;
-        if let Some(score) = score
-            && best_scored.is_none_or(|(_, least)| score < least)
-        {
-            best_scored = Some((index, score));
-        }
-        if prev_default.is_none() && previous == Some(&**name) {
-            prev_default = Some((index, score));
-        }
+        default.add(index, name, score);
         if need_runner_up {
             let key = score.unwrap_or(f64::INFINITY);
             if top1.is_none_or(|(_, k1)| key.total_cmp(&k1).is_lt()) {
@@ -169,19 +208,10 @@ pub(super) fn summarize(
         }
     }
 
-    let global = match best_scored {
-        Some((best, least)) => {
-            let kept = prev_default.and_then(|(index, score)| {
-                score
-                    .is_some_and(|score| score <= least + tolerance)
-                    .then_some(index)
-            });
-            kept.unwrap_or(best)
-        }
-        None => first_live
-            .or_else(|| soonest.map(|(index, _)| index))
-            .unwrap_or(0),
-    };
+    let global = default
+        .choice()
+        .or_else(|| soonest.map(|(index, _)| index))
+        .unwrap_or(0);
     let runner_up = if need_runner_up {
         match top1 {
             Some((i1, _)) if i1 != global => Some(i1),
@@ -256,43 +286,21 @@ pub(super) fn rows<'a>(
         .collect()
 }
 
-/// The least score among the allowed, non-ejected rows with a delay, keeping `previous` while it is within
-/// `tolerance` of the best (url-test's hysteresis). With no delay anywhere, the first allowed row.
 pub(super) fn default_of(
     rows: &[Row<'_>],
     previous: Option<&str>,
     tolerance: f64,
     allowed: impl Fn(&Row<'_>) -> bool,
 ) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    let mut first = None;
+    let mut default = DefaultRule::new(previous, tolerance);
     for (index, row) in rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.ejected && allowed(row))
     {
-        first.get_or_insert(index);
-        if let Some(score) = row.score
-            && best.is_none_or(|(_, least)| score < least)
-        {
-            best = Some((index, score));
-        }
+        default.add(index, row.name, row.score);
     }
-    let (best, least) = best.map_or((None, 0.0), |(index, score)| (Some(index), score));
-    let Some(best) = best else {
-        return first;
-    };
-    let kept = previous
-        .and_then(|name| {
-            rows.iter()
-                .position(|row| &**row.name == name && !row.ejected && allowed(row))
-        })
-        .filter(|&index| {
-            rows.get(index)
-                .and_then(|row| row.score)
-                .is_some_and(|score| score <= least + tolerance)
-        });
-    Some(kept.unwrap_or(best))
+    default.choice()
 }
 
 pub(super) fn soonest_ejected(

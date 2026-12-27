@@ -10,7 +10,8 @@ cargo build --release -p concord-desktop
 ```
 
 The executable is written to `target/release/concord` (`concord.exe` on Windows). A release build uses link-time
-optimisation and takes several minutes.
+optimisation and takes several minutes. Run `concord --version` to print the product version. To set it,
+export `CONCORD_VERSION` as `X.Y.Z` before building. Local builds default to the Cargo package version.
 
 On Windows the build compiles BoringSSL from source and also needs:
 
@@ -36,6 +37,10 @@ Concord loads the profile, opens the listeners it declares (`mixed-port`, `port`
 `log-level`. Ctrl-C or SIGTERM stops it. `-f` is accepted for `-c`, as mihomo spells it.
 
 TUN needs the privileges the platform requires to create a device and change routes.
+
+On Windows the TUN adapter's GUID is derived from its name, as in mihomo and sing-box, so Windows keeps one network
+profile for it across restarts. Profiles that older Concord builds left behind with a random GUID each time
+(`Network 2`, `Network 3`, and so on) are not removed.
 
 ### Running As A Server
 
@@ -116,7 +121,8 @@ proxy-groups:
 ```
 
 The dashboard's `now` shows the first choice for a new site. Lower scores win. The group starts with the median
-successful probe delay, applies the priority factor and adds a penalty for failures. It keeps the previous choice
+successful probe delay, applies the priority factor and adds a penalty for failures. Failed dials, failed UDP
+associations and proxy errors before the first response count as failures. It keeps the previous choice
 while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you clear the
 selection or the member is ejected. The dashboard shows the pin as `fixed`.
 
@@ -125,6 +131,12 @@ selection or the member is ejected. The dashboard shows the pin as `fixed`.
   succeed, take more than three times the probe delay and exceed it by more than `tolerance`. A normal dial clears
   the correction. It also expires after one `interval` without fresh confirmation (300 seconds without a schedule).
   This affects both new TCP sites and UDP.
+- **Intermittently slow members.** A member can be slow too often to trust while usual dials keep clearing the
+  correction above. A TCP dial or TLS first response is slow for the member when it exceeds both thresholds against
+  the probe delay and against the site's best time on that member. Slow dials to two sites among the member's last
+  ten dials, or slow first responses from three sites among its last ten, raise its delay to at least the shortest
+  of them for one `interval`. URL tests count too: when at least three of the last ten are slow against the
+  member's usual test, the third slowest replaces the median, unless the member's last ten dials were all usual.
 - **One slow site.** TCP remembers a member for an hour after each use, by registrable domain or destination IP.
   Faster probes elsewhere alone leave it there. If two dials in a row or two TLS first responses in a row exceed
   both thresholds above against the site's best time on that member, the next connection can try the default or
@@ -158,7 +170,22 @@ which defaults to the `MetaCubeX/meta-rules-dat` releases. Files placed there be
 ## Dashboards
 
 The profile's `external-controller` and `secret` serve the Clash REST API, so dashboards such as metacubexd, zashboard
-and yacd connect as they do to other Clash cores. [compatibility.md](compatibility.md) lists the endpoints that differ.
+and yacd connect as they do to other Clash cores. The controller moves with each profile the core loads, except one a
+dashboard asks it to reload, which leaves the controller where it is, as mihomo does. [compatibility.md](compatibility.md) lists the endpoints that differ.
+
+`concord run` can serve the dashboard itself. Unpack a dashboard's static build into a directory inside the home
+directory and point `external-ui` at it:
+
+```yaml
+external-controller: 127.0.0.1:9090
+secret: change-me
+external-ui: ui
+```
+
+With the files in `~/.config/concord/ui`, open `http://127.0.0.1:9090/ui/`. Concord does not download a dashboard.
+Everything in the directory is readable without the `secret`, so keep nothing else in it: pointing `external-ui` at
+the home directory itself serves `config.yaml`, with the `secret` in it. The API still requires the `secret`. The
+directory cannot pass through a symlink.
 
 ## Embedding
 
@@ -168,8 +195,8 @@ and DNS queries, with cancellation and live streams.
 
 ## MITM Resource Limits
 
-When `mitm.enable` is true, Concord uses the same defaults on every platform. Any field set to a positive value
-under `mitm.limits` overrides the default; zero or less keeps it.
+When `mitm.enable` is true, Concord uses the defaults below on every platform but iOS (see MITM In An iOS Packet
+Tunnel). Any field set to a positive value under `mitm.limits` overrides the default; zero or less keeps it.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -182,10 +209,15 @@ under `mitm.limits` overrides the default; zero or less keeps it.
 | `certificate-cache` | `1024` | Forged leaf certificate LRU capacity |
 | `max-sessions` | `0` (unbounded) | Maximum concurrent decrypted TLS sessions |
 
+A script or body rewrite that a limit, memory pressure, its place in the queue or its time leaves undone passes the
+message on as it came, as does a body that does not decode as its `Content-Encoding` says. The log names the script or the module of the rewrite and why, once a minute at most for each,
+with how many more there were; the exchange lists it in a capture as `skipped`. A body over `max-body-size`, or in an
+encoding Concord does not decode, is only an `info` line and not in the capture, except on iOS.
+
 Fixed MITM script and UI product limits across both platforms:
 
-- Persistent script store total cap (`$persistentStore`): `8 MiB` of live keys and values; the JSON file that holds them can be larger.
-- Persistent script store per-value cap (`$persistentStore.write`): `4 MiB` on both desktop and Android (Surge documents `4 MB` on iOS and `32 MB` on Mac).
+- Persistent script store total cap (`$persistentStore`): `8 MiB` of live keys and values, `1 MiB` in an iOS packet tunnel; the JSON file that holds them can be larger.
+- Persistent script store per-value cap (`$persistentStore.write`): `4 MiB` on both desktop and Android; in an iOS packet tunnel a value has to fit the `1 MiB` of the whole store (Surge documents `4 MB` on iOS and `32 MB` on Mac).
 - Maximum per-request/response script timeout: `60 s` (default `5 s`).
 - Maximum cron/event/generic task script timeout: `3600 s`.
 - Maximum `console.log` lines retained for manual script run output: `200`.
@@ -208,6 +240,39 @@ Fixed MITM certificate and connection limits:
 - A decrypted HTTP/1.1 or HTTP/2 client connection is closed after `30 s` with no request under way; a request head still arriving counts as idle, so a client sending one slowly is closed too. HTTP/2 connections used to stay open up to `5 min` idle; a client opens a new one when it next sends a request.
 - A decrypted connection with a request under way is not closed for lack of progress, since a silent long poll or event stream looks the same as a stalled one. It holds its `max-sessions` slot until either side or MITM ends it; connections past the limit are relayed undecrypted.
 - `$httpClient` follows up to `20` redirects, as browsers do, turning only a `POST` into a `GET` on `301` and `302`; its `timeout` (default `5 s`) bounds the whole request, the upstream TLS handshake included. A `timeout` below `300` is in seconds, as in Surge; `300` or more is in milliseconds, as in Loon.
+
+### MITM In An iOS Packet Tunnel
+
+The system ends a Packet Tunnel extension at 50 MiB, so decryption, rewrites and scripts run there with less. A value
+under `mitm.limits` may lower a limit and never raises it: a higher one is held to the limit, with a warning that names
+the field.
+
+| Limit | iOS | Past it |
+| --- | --- | --- |
+| `max-body-size`, and the `max-size` of a script line | `1 MiB` | The body passes on as it came |
+| `body-buffer` | `2 MiB` | The body passes on as it came; a TLS connection opened meanwhile is relayed undecrypted |
+| `script-concurrency`, shared with jq | `1` | A script or jq rewrite waits its turn, within its own time limit |
+| `script-memory` | `12 MiB` | The script fails and the message passes on as it came |
+| `max-sessions` | `48` | The connection is relayed undecrypted |
+| `certificate-cache` | `128` | The certificate is signed again |
+| `capture-entries`, `capture-bytes` | `500`, `2 MiB` | The oldest records go |
+| `$persistentStore` | `1 MiB` | The write fails |
+| Upstream HTTP/2 receive window, for each stream and connection | `512 KiB`, `1 MiB` | The server waits |
+
+A script given a body, and a body rewrite, also run only while what they need keeps the process under 32 MiB, checked
+once when their turn comes; otherwise the message passes on as it came. A script given no body is not held to that and
+gets a smaller heap when little is left, and one that runs out of it is reported as left undone for want of memory
+rather than as failed; but at 32 MiB the memory watchdog raises the pressure to level `2` below, where no HTTP script
+starts, with a body or without. Never held back for memory are `SCRIPT` rules, `dns` scripts and, on a decrypted
+connection, rules that reject, redirect or answer without reading a body; the scripts among them still wait for the one
+slot, and a `SCRIPT` rule that gets none within its `timeout`, because a long `cron` script holds it, does not match. A
+body over a limit is logged as a warning here and listed in the capture as well.
+
+Besides those past `max-sessions`, two kinds of connection are relayed as they came for as long as they last, so that no
+rewrite, mock or HTTP script acts on them, those that reject included: a TLS connection opened while the bodies being
+worked on fill `body-buffer`, with a warning that names the host, and any connection opened at pressure level `3`. The
+watchdog raises that level at 38 MiB and closes the connections there are; those the apps open again are relayed so
+until the process is back under 32 MiB.
 
 MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog; each
 level adds to the ones below it, and new work runs again once the level is back down. A level the host reports holds

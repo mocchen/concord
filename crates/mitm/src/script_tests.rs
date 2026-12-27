@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::limits::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
-use crate::script::testkit::{FakeRuntime, sync_program};
+use crate::script::testkit::{FakeRuntime, granted_program, sync_program};
 use crate::script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, ScriptError, ScriptProgram, ScriptResponse,
     ScriptResult, ScriptRuntime,
@@ -337,6 +337,7 @@ async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
         !rig.mitm
             .engine()
             .unwrap()
+            .core
             .match_tcp(&flow("example.test", 443)),
         "decrypting under the relay level"
     );
@@ -674,6 +675,40 @@ async fn a_compressed_body_goes_on_as_it_came_unless_a_script_changes_it() {
 }
 
 #[tokio::test]
+async fn a_compressed_response_made_a_304_states_no_length_of_the_decoded_body() {
+    let back = sync_program(|invocation| {
+        let read = invocation.response.as_ref().unwrap().body.as_ref();
+        Ok(ScriptResult {
+            status: 304,
+            body: read.map(|body| body.to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let wire = gzipped(&[b'a'; 4096]);
+    let handler: Handler = Arc::new(move |_| Reply {
+        status: 200,
+        headers: vec![("Content-Encoding".into(), "gzip".into())],
+        body: wire.clone(),
+    });
+    // Over h2: an HTTP/1 server leaves the length off a 304 by itself.
+    let server = start_server(true, &["h2"], handler).await;
+    let rig = scripted_on(&server, vec![("back", back)]);
+    let mut raw = config(json!([
+        r"B = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=back.js",
+    ]));
+    raw["h2"] = json!(true);
+    rig.config(raw).await;
+    let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let answer = client.get("/p").await;
+    assert_eq!(answer.status.as_u16(), 304);
+    let length = answer.headers.get("content-length");
+    assert!(length.is_none(), "{length:?}");
+    assert!(answer.body.is_empty());
+}
+
+#[tokio::test]
 async fn a_compressed_body_goes_on_with_its_trailers_or_those_a_script_gives() {
     let wire = gzipped(&[b'a'; 400]);
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -797,10 +832,7 @@ async fn a_request_script_that_read_the_body_frames_it_by_what_it_returns() {
 
 #[tokio::test]
 async fn a_body_decoded_for_a_script_that_fails_goes_on_as_it_came() {
-    let skipped = sync_program(|invocation| {
-        assert!(invocation.input_pool.is_some(), "its input is not charged");
-        Err(ScriptError("the MITM memory budget is full".into()))
-    });
+    let skipped = sync_program(|_| Err(ScriptError("the MITM memory budget is full".into())));
     let wire = gzipped(&[b'a'; 400]);
     let handler: Handler = {
         let wire = wire.clone();
@@ -827,6 +859,103 @@ async fn a_body_decoded_for_a_script_that_fails_goes_on_as_it_came() {
     assert_eq!(answer.body, wire);
     assert_eq!(answer.header("content-encoding"), "gzip");
     assert_eq!(answer.header("content-length"), wire.len().to_string());
+}
+
+#[tokio::test]
+async fn a_body_that_does_not_decode_goes_on_as_it_came_and_a_bare_deflate_is_read() {
+    let mut bare = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut bare, b"an ad").unwrap();
+    let bare = bare.finish().unwrap();
+    let cut = gzipped(b"an ad");
+    let bodies = [
+        ("gzip", cut[..cut.len() - 4].to_vec()),
+        ("deflate", [&bare[..], b"more"].concat()),
+        ("deflate", bare),
+    ];
+    let handler: Handler = {
+        let bodies = bodies.clone();
+        Arc::new(move |seen| {
+            let (coding, body) = &bodies[seen.path[2..].parse::<usize>().unwrap()];
+            Reply {
+                status: 200,
+                headers: vec![("Content-Encoding".into(), (*coding).into())],
+                body: body.clone(),
+            }
+        })
+    };
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let clean = sync_program(|invocation| {
+        let read = invocation.response.as_ref().unwrap().body.as_ref().unwrap();
+        assert_eq!(read.as_ref(), b"an ad");
+        Ok(ScriptResult {
+            body: Some(b"an xx".to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let rig = scripted_on(&server, vec![("clean", clean)]);
+    let mut section = config(json!([
+        r"S = type=http-response,pattern=^https://example\.test/s,requires-body=1,script-path=clean.js",
+    ]));
+    section["body-rewrite"] = json!([r"http-response ^https://example\.test/r ad xx"]);
+    assert!(rig.config(section).await.is_empty());
+    rig.mitm.set_capture(true);
+    for by in ["r", "s"] {
+        for (at, (coding, wire)) in bodies.iter().enumerate() {
+            let mut client = rig.client().await;
+            let answer = client.get(&format!("/{by}{at}")).await;
+            let kind = if at == 2 {
+                assert_eq!(answer.body, b"an xx", "{by}{at}");
+                assert!(!answer.headers.contains_key("content-encoding"));
+                false
+            } else {
+                assert_eq!(&answer.body, wire, "{by}{at}");
+                assert_eq!(answer.header("content-encoding"), *coding);
+                assert_eq!(answer.header("content-length"), wire.len().to_string());
+                true
+            };
+            assert_eq!(last_skipped(&rig).len() == 1, kind, "{by}{at}");
+        }
+    }
+}
+
+/// What the newest captured exchange says was left undone.
+fn last_skipped(rig: &Rig) -> Vec<String> {
+    let query = crate::ExchangeQuery::default();
+    let newest = rig
+        .mitm
+        .query(&query)
+        .exchanges
+        .iter()
+        .map(|it| it.id)
+        .max();
+    let exchange = rig.mitm.exchange(newest.unwrap()).unwrap();
+    exchange
+        .actions
+        .into_iter()
+        .filter(|action| action.kind == "skipped")
+        .map(|action| action.detail)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_script_held_up_by_an_undone_rewrite_is_listed_without_a_memory_limit() {
+    let unreached = sync_program(|_| panic!("it reads a body whose rewrite was left undone"));
+    let (_server, rig) = scripted(vec![("held", unreached)]).await;
+    let mut section = config(json!([
+        r"S = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=held.js",
+    ]));
+    section["limits"] = json!({"max-body-size": 1024});
+    section["body-rewrite"] = json!([r"http-response ^https://example\.test/ z zzzzzzzz"]);
+    assert!(rig.config(section).await.is_empty());
+    rig.mitm.set_capture(true);
+    let mut client = rig.client().await;
+    let sent = "z".repeat(512);
+    let request = client.request("POST", "/p", &[], &sent);
+    let answer = client.send(request).await.unwrap();
+    assert_eq!(answer.text(), format!("example.test|/p||{sent}"));
+    let skipped = last_skipped(&rig);
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("script S"), "{skipped:?}");
 }
 
 #[tokio::test]
@@ -1116,6 +1245,32 @@ async fn a_response_script_head_leaves_the_length_to_the_answer() {
     let head = client.send(request).await.unwrap();
     assert_eq!(head.header("x-added"), "1");
     assert_eq!(head.header("content-length"), "10");
+}
+
+#[tokio::test]
+async fn a_body_a_script_gives_an_answer_to_head_leaves_its_encoding() {
+    let gives = sync_program(|_| {
+        Ok(ScriptResult {
+            body: Some(b"unsent".to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let handler: Handler = Arc::new(|_| Reply {
+        status: 200,
+        headers: vec![("Content-Encoding".into(), "gzip".into())],
+        body: gzipped(b"0123456789"),
+    });
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let rig = scripted_on(&server, vec![("gives", gives)]);
+    rig.config(config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=gives.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    let request = client.request("HEAD", "/p", &[], "");
+    let head = client.send(request).await.unwrap();
+    assert_eq!(head.header("content-encoding"), "gzip");
+    assert!(!head.headers.contains_key("content-length"));
 }
 
 #[tokio::test]
@@ -1469,10 +1624,12 @@ async fn scripts_leave_what_they_fail_on_time_out_on_or_cannot_read() {
     };
     let hangs: Arc<dyn ScriptProgram> = {
         let runs = runs.clone();
-        Arc::new(crate::script::testkit::FakeProgram(Arc::new(move |_| {
-            runs.fetch_add(1, Ordering::SeqCst);
-            Box::pin(std::future::pending())
-        })))
+        Arc::new(crate::script::testkit::FakeProgram(Arc::new(
+            move |_, _| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            },
+        )))
     };
     fn replace(text: &str) -> Result<ScriptResult, ScriptError> {
         Ok(ScriptResult {
@@ -1630,14 +1787,15 @@ async fn the_user_runs_a_task_and_sees_what_it_wrote() {
         })
     });
     let (release, released) = tokio::sync::watch::channel(false);
-    let slow: Arc<dyn ScriptProgram> =
-        Arc::new(crate::script::testkit::FakeProgram(Arc::new(move |_| {
+    let slow: Arc<dyn ScriptProgram> = Arc::new(crate::script::testkit::FakeProgram(Arc::new(
+        move |_, _| {
             let mut released = released.clone();
             Box::pin(async move {
                 let _ = released.wait_for(|done| *done).await;
                 Ok(ScriptResult::default())
             })
-        })));
+        },
+    )));
     let (_server, rig) = scripted(vec![("tool", tool), ("slow", slow)]).await;
     rig.config(config(json!([
         "Tool = type=generic,script-path=tool.js",
@@ -1787,6 +1945,7 @@ async fn a_quantumult_x_modules_body_script_runs_on_a_binary_response() {
     let environment = Environment {
         system: String::new(),
         language: String::new(),
+        system_version: String::new(),
     };
     let def = read_module(
         text,
@@ -1794,8 +1953,10 @@ async fn a_quantumult_x_modules_body_script_runs_on_a_binary_response() {
             arguments: &none,
             attachments: &none,
             environment: &environment,
+            limit: concord_config::mitm::module::ModuleLimit::default(),
         },
-    );
+    )
+    .unwrap();
     let module = AppliedModule {
         spec: ModuleSpec::default(),
         text: text.to_string(),
@@ -2310,7 +2471,8 @@ struct HoldProgram {
 impl ScriptProgram for HoldProgram {
     async fn run(
         &self,
-        _inv: crate::script::ScriptInvocation,
+        _: crate::script::ScriptInvocation,
+        _: crate::script::Grant,
     ) -> Result<ScriptResult, ScriptError> {
         self.entered.notify_one();
         self.release.notified().await;
@@ -2463,8 +2625,8 @@ async fn script_pool_shares_concurrency_and_per_slot_memory_across_all_kinds() {
     let observed = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
     let record = |seen: &Arc<std::sync::Mutex<Vec<u64>>>, value: &'static str| {
         let seen = seen.clone();
-        sync_program(move |invocation| {
-            lock(&seen).push(invocation.memory_limit);
+        granted_program(move |_, grant| {
+            lock(&seen).push(grant.memory);
             Ok(ScriptResult {
                 value: value.as_bytes().to_vec(),
                 ..ScriptResult::default()
@@ -2480,9 +2642,9 @@ async fn script_pool_shares_concurrency_and_per_slot_memory_across_all_kinds() {
     let rule_prog = {
         let flag = rule_started.clone();
         let seen = observed.clone();
-        sync_program(move |invocation| {
+        granted_program(move |_, grant| {
             flag.store(true, Ordering::SeqCst);
-            lock(&seen).push(invocation.memory_limit);
+            lock(&seen).push(grant.memory);
             Ok(ScriptResult {
                 value: br#"{"matched":true}"#.to_vec(),
                 ..ScriptResult::default()
@@ -2612,14 +2774,15 @@ async fn script_permit_held_until_runtime_thread_exits_and_shared_across_reloads
     impl ScriptProgram for ThreadedPermitProgram {
         async fn run(
             &self,
-            invocation: crate::script::ScriptInvocation,
+            _: crate::script::ScriptInvocation,
+            grant: crate::script::Grant,
         ) -> Result<ScriptResult, ScriptError> {
             let rx = lock(&self.release).take().expect("release channel");
             let started = self.started.clone();
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                // Move permit onto the runtime OS thread, matching QuickJS execution.
-                let _permit = invocation.permit;
+                // Move the slot onto the runtime OS thread, matching QuickJS execution.
+                let _slot = grant.slot;
                 started.notify_one();
                 let _ = rx.recv();
                 let _ = done_tx.send(Ok(ScriptResult {
@@ -2983,23 +3146,27 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
     let mut runtime = FakeRuntime::default();
     runtime.0.insert("probe".to_string(), {
         let seen = observed.clone();
-        sync_program(move |invocation| {
-            lock(&seen).push(invocation.memory_limit);
+        granted_program(move |_, grant| {
+            lock(&seen).push(grant.memory);
             Ok(ScriptResult {
                 value: b"\"ok\"".to_vec(),
                 ..ScriptResult::default()
             })
         })
     });
-    let mitm = Mitm::new(MitmEnv {
-        home: Arc::new(HomeDir::new(home.path())),
-        trust: TrustStore::new(&[], Vec::new()),
-        dialer: TestDialer::new(server.addr),
-        clock: Arc::new(UtcClock),
-        runtime: Some(Arc::new(runtime)),
-        events: Arc::new(Notices::default()),
-        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
-    });
+    let mitm = Mitm::with_runtime(
+        MitmEnv {
+            ceilings: None,
+            memory: None,
+            home: Arc::new(HomeDir::new(home.path())),
+            trust: TrustStore::new(&[], Vec::new()),
+            dialer: TestDialer::new(server.addr),
+            clock: Arc::new(UtcClock),
+            events: Arc::new(Notices::default()),
+            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+        },
+        Some(Arc::new(runtime)),
+    );
     mitm.generate_certificate().unwrap();
     std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
     std::fs::write(mitm.authority().resources_dir().join("probe.js"), "probe").unwrap();
@@ -3013,7 +3180,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
     .unwrap();
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let def = MitmDef::read(&raw);
-    let limits = crate::resolve_limits(def.limits).unwrap();
+    let limits = crate::resolve_limits(def.limits, None).unwrap().0;
     let prepared = mitm
         .prepare(
             crate::PrepareTarget::from_def(
@@ -3021,6 +3188,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
                 limits,
                 mitm.current_trust(),
                 std::collections::HashMap::new(),
+                Default::default(),
             ),
             &tasks,
         )
@@ -3038,6 +3206,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
         script_memory: 480 << 20,
         capture_entries: 2000,
         capture_bytes: 64 << 20,
+        script_body: 80 << 20,
     };
     assert_eq!(mitm.engine().unwrap().core.config.limits, expected);
 
@@ -3055,7 +3224,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
     }))
     .unwrap();
     assert!(
-        crate::resolve_limits(MitmDef::read(&bad).limits).is_err(),
+        crate::resolve_limits(MitmDef::read(&bad).limits, None).is_err(),
         "a script pool below one byte a slot must be rejected"
     );
     assert_eq!(
@@ -3077,9 +3246,10 @@ async fn shrink_reload_caps_delayed_old_gen_and_blocks_new_until_old_exits() {
     impl ScriptProgram for HoldWithObserved {
         async fn run(
             &self,
-            invocation: crate::script::ScriptInvocation,
+            _: crate::script::ScriptInvocation,
+            grant: crate::script::Grant,
         ) -> Result<ScriptResult, ScriptError> {
-            lock(&self.seen).push(invocation.memory_limit);
+            lock(&self.seen).push(grant.memory);
             self.entered.notify_one();
             self.release.notified().await;
             Ok(ScriptResult {
@@ -3094,8 +3264,8 @@ async fn shrink_reload_caps_delayed_old_gen_and_blocks_new_until_old_exits() {
     let release = Arc::new(tokio::sync::Notify::new());
     let record = |seen: &Arc<std::sync::Mutex<Vec<u64>>>| {
         let seen = seen.clone();
-        sync_program(move |invocation| {
-            lock(&seen).push(invocation.memory_limit);
+        granted_program(move |_, grant| {
+            lock(&seen).push(grant.memory);
             Ok(ScriptResult {
                 value: b"\"ok\"".to_vec(),
                 ..ScriptResult::default()
@@ -3197,11 +3367,12 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         tokio_util::sync::CancellationToken::new(),
     );
     let mitm = Arc::new(Mitm::new(MitmEnv {
+        ceilings: None,
+        memory: None,
         home,
         trust: TrustStore::new(&[], Vec::new()),
         dialer: TestDialer::new(server.addr),
         clock: Arc::new(UtcClock),
-        runtime: None,
         events: Arc::new(Notices::default()),
         tasks: tasks.clone(),
     }));
@@ -3395,19 +3566,22 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let finished = Arc::new(tokio::sync::Notify::new());
     let initial_trust = TrustStore::new(&[], Vec::new());
-    let mitm = Arc::new(Mitm::new(MitmEnv {
+    let runtime = BlockingRuntime {
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: finished.clone(),
+    };
+    let env = MitmEnv {
+        ceilings: None,
+        memory: None,
         home,
         trust: initial_trust.clone(),
         dialer: TestDialer::new(server.addr),
         clock: Arc::new(UtcClock),
-        runtime: Some(Arc::new(BlockingRuntime {
-            entered: entered.clone(),
-            release: release.clone(),
-            finished: finished.clone(),
-        })),
         events: Arc::new(Notices::default()),
         tasks: tasks.clone(),
-    }));
+    };
+    let mitm = Arc::new(Mitm::with_runtime(env, Some(Arc::new(runtime))));
     std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
     std::fs::write(mitm.authority().resources_dir().join("stale.js"), "stale").unwrap();
     std::fs::write(mitm.authority().resources_dir().join("fresh.js"), "fresh").unwrap();
@@ -3771,15 +3945,19 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
     );
     let dialer = TestDialer::new(h1_addr);
     dialer.route("h2origin.test", h2_server.addr);
-    let mitm = Mitm::new(MitmEnv {
-        home,
-        trust: TrustStore::new(&[], Vec::new()),
-        dialer,
-        clock: Arc::new(UtcClock),
-        runtime: Some(Arc::new(CountNoopRuntime(script_runs.clone()))),
-        events: Arc::new(Notices::default()),
-        tasks: tasks.clone(),
-    });
+    let mitm = Mitm::with_runtime(
+        MitmEnv {
+            ceilings: None,
+            memory: None,
+            home,
+            trust: TrustStore::new(&[], Vec::new()),
+            dialer,
+            clock: Arc::new(UtcClock),
+            events: Arc::new(Notices::default()),
+            tasks: tasks.clone(),
+        },
+        Some(Arc::new(CountNoopRuntime(script_runs.clone()))),
+    );
     let info = mitm.generate_certificate().unwrap();
     let (_, pem) = x509_parser::pem::parse_x509_pem(info.pem.as_bytes()).unwrap();
     let root_cert = rustls::pki_types::CertificateDer::from(pem.contents);
@@ -4077,7 +4255,7 @@ async fn wire_http1_connection_trailer_and_header_only_script_after_bypass_prese
 
     use std::collections::BTreeMap;
 
-    use crate::CompileError;
+    use crate::script::CompileError;
 
     struct ReplaceHeadersRuntime(Arc<AtomicUsize>);
 
@@ -4253,7 +4431,7 @@ async fn outbound_framing_clears_or_renames_trailers_and_preserves_trailers_when
     use std::collections::BTreeMap;
     use tokio::net::TcpListener;
 
-    use crate::CompileError;
+    use crate::script::CompileError;
 
     struct TrailerScriptRuntime;
 
@@ -4728,4 +4906,244 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops
     assert_eq!(split_head(&wire2).1, b"hello-world");
 
     h1_srv.await.unwrap();
+}
+
+#[cfg(feature = "script")]
+mod returned_bodies {
+    use super::*;
+
+    /// A rig whose one script is `source`, run by the real runtime on the `kind` phase.
+    async fn returning(rig: &Rig, kind: &str, source: &str) -> Arc<crate::body_pool::BodyPool> {
+        std::fs::create_dir_all(rig.resources()).unwrap();
+        std::fs::write(rig.resources().join("returns.js"), source).unwrap();
+        let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "limits": {
+                "max-body-size": 32 << 20,
+                "body-buffer": 128 << 20,
+                "script-concurrency": 1,
+                "script-memory": 512 << 20,
+            },
+            "script": [format!(
+                r"S = type={kind},pattern=^http://example\.test/,requires-body=1,script-path=returns.js"
+            )],
+        }))
+        .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        rig.mitm.engine().unwrap().core.shared.bodies.clone()
+    }
+
+    async fn plain_origin(headers: Vec<(String, String)>, body: Vec<u8>) -> TestServer {
+        let handler: Handler = Arc::new(move |_| Reply {
+            status: 200,
+            headers: headers.clone(),
+            body: body.clone(),
+        });
+        start_server(false, &[], handler).await
+    }
+
+    /// Sends `request` as plain HTTP and reads up to the end of the answer's head, leaving the
+    /// rest of the answer unread behind a small buffer.
+    async fn answer_head(rig: &Rig, request: &str) -> (tokio::io::DuplexStream, Vec<u8>) {
+        let (mut client, mitm_side) = tokio::io::duplex(4096);
+        let offer = rig
+            .mitm
+            .interceptor()
+            .offer(
+                &flow("example.test", 80),
+                Box::new(mitm_side),
+                request.as_bytes().to_vec(),
+            )
+            .await;
+        tokio::spawn(finish_offer(offer));
+        let mut wire = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !wire.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "the connection closed before its head");
+            wire.extend_from_slice(&chunk[..n]);
+        }
+        (client, wire)
+    }
+
+    const GET_PLAIN: &str = "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_body_a_response_script_returns_is_charged_until_it_is_sent() {
+        let server = plain_origin(Vec::new(), b"x".to_vec()).await;
+        let rig = rig_for(&server, None);
+        let bodies = returning(&rig, "http-response", "$done({body: 'y'.repeat(524288)})").await;
+        let (mut client, mut wire) = answer_head(&rig, GET_PLAIN).await;
+        assert!(bodies.used() >= 524288, "{}", bodies.used());
+        client.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(split_head(&wire).1, vec![b'y'; 524288]);
+        assert!(eventually(|| bodies.used() == 0).await);
+    }
+
+    #[tokio::test]
+    async fn an_answer_a_script_gives_is_charged_until_it_is_sent() {
+        let server = plain_origin(Vec::new(), b"x".to_vec()).await;
+        let rig = rig_for(&server, None);
+        let answer = "$done({response: {status: 200, body: 'y'.repeat(524288)}})";
+        let bodies = returning(&rig, "http-request", answer).await;
+        let (mut client, mut wire) = answer_head(&rig, GET_PLAIN).await;
+        assert!(bodies.used() >= 524288, "{}", bodies.used());
+        client.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(split_head(&wire).1, vec![b'y'; 524288]);
+        assert!(eventually(|| bodies.used() == 0).await);
+    }
+
+    #[tokio::test]
+    async fn a_body_a_request_script_returns_is_charged_until_it_is_sent() {
+        // More than loopback socket buffers take, so it is still being sent while nobody reads.
+        const RETURNED: usize = 16 << 20;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rig = rig_dialing(listener.local_addr().unwrap(), None);
+        let grow = "$done({body: 'y'.repeat(16777216)})";
+        let bodies = returning(&rig, "http-request", grow).await;
+        let request = "POST / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx";
+        let answered = tokio::spawn(async move {
+            let (mut client, mut wire) = answer_head(&rig, request).await;
+            client.read_to_end(&mut wire).await.unwrap();
+            wire
+        });
+        let (mut origin, _) = listener.accept().await.unwrap();
+        let mut came = read_request_head(&mut origin).await;
+        assert!(bodies.used() >= RETURNED, "{}", bodies.used());
+        let end = came.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut left = RETURNED - (came.len() - end);
+        came.resize(1 << 16, 0);
+        while left > 0 {
+            let n = origin.read(&mut came).await.unwrap();
+            assert!(n > 0, "the body ended early");
+            left -= n;
+        }
+        origin
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let wire = answered.await.unwrap();
+        assert!(split_head(&wire).0.starts_with("http/1.1 204"));
+        assert!(eventually(|| bodies.used() == 0).await);
+    }
+
+    /// What `source` makes of a plain `GET` while the pool cannot take what it returns, and
+    /// the origin it may have reached.
+    async fn without_room(kind: &str, source: &str) -> (Vec<u8>, TestServer) {
+        let server = plain_origin(Vec::new(), b"x".to_vec()).await;
+        let rig = rig_for(&server, None);
+        let bodies = returning(&rig, kind, source).await;
+        let _ballast = leave_free(&bodies, 64 << 10).await;
+        let (mut client, mitm_side) = tokio::io::duplex(4096);
+        let request = GET_PLAIN.as_bytes().to_vec();
+        let interceptor = rig.mitm.interceptor();
+        let offer = interceptor
+            .offer(&flow("example.test", 80), Box::new(mitm_side), request)
+            .await;
+        tokio::spawn(finish_offer(offer));
+        let mut wire = Vec::new();
+        let _ = client.read_to_end(&mut wire).await;
+        (wire, server)
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_there_is_no_room_for_leaves_the_response_as_it_was() {
+        let source = "$done({status: 201, headers: {'X-Added': 'yes'}, body: 'y'.repeat(524288)})";
+        let (wire, _server) = without_room("http-response", source).await;
+        let (head, body) = split_head(&wire);
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(!head.contains("x-added"), "{head}");
+        assert_eq!(body, b"x");
+    }
+
+    #[tokio::test]
+    async fn an_answer_there_is_no_room_for_lets_the_request_through() {
+        let source = "$done({response: {status: 201, body: 'y'.repeat(524288)}})";
+        let (wire, server) = without_room("http-request", source).await;
+        let (head, body) = split_head(&wire);
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert_eq!(body, b"x");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_script_slot_stays_taken_until_the_caller_has_what_it_returned() {
+        let server = plain_origin(Vec::new(), b"x".to_vec()).await;
+        let rig = rig_for(&server, None);
+        returning(&rig, "http-response", "$done({body: 'y'})").await;
+        let core = rig.mitm.engine().unwrap().core.clone();
+        let kind = crate::script::ScriptKind::HttpResponse;
+        let script = core.config.rules.script_by_name(kind, "S").unwrap();
+        let dial = Arc::new(crate::quickjs::tests::Loopback(None));
+        let mut invocation = crate::script::ScriptInvocation::base(dial);
+        invocation.request = Some(crate::script::ScriptRequest {
+            id: String::new(),
+            url: "http://example.test/".into(),
+            method: "GET".into(),
+            header: Default::default(),
+            body: None,
+        });
+        invocation.response = Some(ScriptResponse {
+            status: 200,
+            header: Default::default(),
+            body: Some(bytes::Bytes::from_static(b"x")),
+            trailers: None,
+        });
+        let (result, slot) = core.invoke(script, invocation).await.unwrap();
+        assert_eq!(result.body.as_deref(), Some(b"y".as_slice()));
+        // The runtime's thread has let go of the slot once the caller holds the only handle.
+        assert!(eventually(|| Arc::strong_count(&slot) == 1).await);
+        assert_eq!(core.shared.script_pool.active_count(), 1);
+        drop(slot);
+        assert_eq!(core.shared.script_pool.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_ambiguously_framed_request_is_rejected_whatever_room_there_is() {
+        let source = "$done({headers: {'Content-Length': '999'}, body: 'y'.repeat(524288)})";
+        let (wire, server) = without_room("http-request", source).await;
+        assert!(
+            !wire.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&wire)
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_abort_holds_whatever_body_comes_with_it() {
+        let source = "$done({abort: true, body: 'y'.repeat(524288)})";
+        let (wire, _server) = without_room("http-response", source).await;
+        assert!(
+            !wire.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&wire)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_an_answer_without_one_drops_needs_no_room() {
+        let source = "$done({status: 304, body: 'y'.repeat(524288)})";
+        let (wire, _server) = without_room("http-response", source).await;
+        let (head, body) = split_head(&wire);
+        assert!(head.starts_with("http/1.1 304"), "{head}");
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_compressed_body_a_script_hands_back_keeps_no_charge_of_its_own() {
+        let packed = gzipped(&[b'a'; 4096]);
+        let coding = vec![("Content-Encoding".to_string(), "gzip".to_string())];
+        let server = plain_origin(coding, packed.clone()).await;
+        let rig = rig_for(&server, None);
+        let bodies = returning(&rig, "http-response", "$done({body: $response.body})").await;
+        let (mut client, mut wire) = answer_head(&rig, GET_PLAIN).await;
+        client.read_to_end(&mut wire).await.unwrap();
+        let (head, body) = split_head(&wire);
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        assert_eq!(body, packed);
+        assert!(eventually(|| bodies.used() == 0).await);
+    }
 }

@@ -12,6 +12,7 @@ mod desktop;
 mod ip_helper;
 mod linux;
 mod ranges;
+#[cfg(any(windows, test))]
 mod strict;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "SystemConfiguration is a C API")]
@@ -26,18 +27,19 @@ use std::net::IpAddr;
 use std::ops::Range;
 
 use async_trait::async_trait;
-#[cfg(any(test, feature = "testing"))]
-use concord_common::sync::lock;
 
 use crate::options::{Prefix, TunOptions};
+use crate::runner::SelfExclusion;
 
 pub use binding::InterfaceBinding;
-pub use desktop::{ManagerBackend, plan_desktop};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub use desktop::ManagerBackend;
+pub use desktop::plan_desktop;
 pub use linux::plan_linux;
-pub use ranges::{excluded_uids, subtract};
-pub use strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
+#[cfg(any(linux_host, test))]
+pub(crate) use ranges::{auto_route_ranges, excluded_uids};
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_host)]
 pub use linux::NetlinkBackend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +76,7 @@ pub struct RuleSpec {
     pub sport: Option<(u16, u16)>,
     pub dport: Option<(u16, u16)>,
     pub suppress_prefixlen: Option<u32>,
+    pub fwmark: Option<(u32, u32)>,
 }
 
 impl RuleSpec {
@@ -91,6 +94,7 @@ impl RuleSpec {
             sport: None,
             dport: None,
             suppress_prefixlen: None,
+            fwmark: None,
         }
     }
 }
@@ -111,6 +115,7 @@ pub enum Step {
     /// dynamic store entry on macOS.
     Dns {
         ifname: String,
+        if_index: u32,
         servers: Vec<IpAddr>,
     },
     /// Loose reverse-path filtering on the interface when the system runs it strict.
@@ -188,6 +193,10 @@ impl RuleRange {
             })?;
         Ok(RuleRange { start, end })
     }
+
+    fn holds(self, priority: u32) -> bool {
+        (self.start..=self.end).contains(&priority)
+    }
 }
 
 /// How the plan's rules are cleared: what an earlier run left, before they go in, and the
@@ -222,6 +231,14 @@ impl Plan {
     }
 }
 
+/// Port-53 traffic outside the tunnel is blocked too, so no other adapter leaks a query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrictRoute {
+    pub if_index: u32,
+    pub inet4: bool,
+    pub inet6: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct IfaceInfo {
     pub name: String,
@@ -231,17 +248,17 @@ pub struct IfaceInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
     Linux,
-    MacOs,
+    Mac,
     Windows,
     Other,
 }
 
 impl Os {
     pub fn current() -> Os {
-        if cfg!(target_os = "linux") {
+        if cfg!(linux_host) {
             Os::Linux
         } else if cfg!(target_os = "macos") {
-            Os::MacOs
+            Os::Mac
         } else if cfg!(target_os = "windows") {
             Os::Windows
         } else {
@@ -255,7 +272,7 @@ impl Os {
 pub fn plan(os: Os, options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan> {
     match os {
         Os::Linux => plan_linux(options, iface),
-        Os::MacOs | Os::Windows => Ok(plan_desktop(os, options, iface)),
+        Os::Mac | Os::Windows => Ok(plan_desktop(os, options, iface)),
         Os::Other => Ok(Plan::default()),
     }
 }
@@ -267,6 +284,7 @@ pub struct Swept {
     pub failures: Vec<io::Error>,
 }
 
+#[cfg(any(linux_host, test, feature = "testing"))]
 #[async_trait]
 pub trait RuleTable: Send {
     type Rule: Send;
@@ -277,10 +295,11 @@ pub trait RuleTable: Send {
     async fn delete(&mut self, rule: Self::Rule) -> io::Result<bool>;
 }
 
+#[cfg(any(linux_host, test, feature = "testing"))]
 pub async fn sweep<T: RuleTable>(table: &mut T, range: RuleRange) -> io::Result<Swept> {
     let mut swept = Swept::default();
     for (priority, rule) in table.list().await? {
-        if !(range.start..=range.end).contains(&priority) {
+        if !range.holds(priority) {
             continue;
         }
         match table.delete(rule).await {
@@ -337,10 +356,13 @@ impl<B: RouteBackend> RouteSession<B> {
 
     /// Stops at the first failure other than DNS and leaves the undo to
     /// [`teardown`](Self::teardown).
-    pub async fn install(&mut self) -> Result<Vec<String>, RouteError> {
+    pub async fn install(
+        &mut self,
+        owner: Option<&dyn SelfExclusion>,
+    ) -> Result<Vec<String>, RouteError> {
         let mut notes = self.plan.warnings.clone();
         let at = self.plan.sweep_at();
-        self.add(0..at, &mut notes).await?;
+        self.add(0..at, owner, &mut notes).await?;
         let (removed, failures) = self.clear_rules().await;
         if let Some(failure) = failures.into_iter().next() {
             return Err(failure);
@@ -348,13 +370,15 @@ impl<B: RouteBackend> RouteSession<B> {
         if removed > 0 {
             notes.push(format!("removed {removed} stale policy rules"));
         }
-        self.add(at..self.plan.steps.len(), &mut notes).await?;
+        self.add(at..self.plan.steps.len(), owner, &mut notes)
+            .await?;
         Ok(notes)
     }
 
     async fn add(
         &mut self,
         steps: Range<usize>,
+        owner: Option<&dyn SelfExclusion>,
         notes: &mut Vec<String>,
     ) -> Result<(), RouteError> {
         for index in steps {
@@ -364,6 +388,9 @@ impl<B: RouteBackend> RouteSession<B> {
             match self.backend.apply(Op::Add, step).await {
                 Ok(()) => {
                     self.held.insert(index);
+                    if let (Step::Dns { servers, .. }, Some(owner)) = (step, owner) {
+                        owner.dns_published(servers);
+                    }
                 }
                 // mihomo runs resolvectl detached and ignores its exit status. It fails
                 // whenever systemd-resolved cannot see the interface, such as one inside
@@ -384,7 +411,12 @@ impl<B: RouteBackend> RouteSession<B> {
 
     /// Deletes, last first, what of `steps` went in; the plan's rules go with
     /// [`clear_rules`](Self::clear_rules) instead.
-    async fn undo(&mut self, steps: Range<usize>, failures: &mut Vec<RouteError>) {
+    async fn undo(
+        &mut self,
+        steps: Range<usize>,
+        owner: Option<&dyn SelfExclusion>,
+        failures: &mut Vec<RouteError>,
+    ) {
         for index in steps.rev() {
             let Some(step) = self.plan.steps.get(index) else {
                 continue;
@@ -397,6 +429,9 @@ impl<B: RouteBackend> RouteSession<B> {
                 };
             if undone {
                 delete(&mut self.backend, step, failures).await;
+                if let (Step::Dns { .. }, Some(owner)) = (step, owner) {
+                    owner.dns_published(&[]);
+                }
             }
         }
     }
@@ -420,7 +455,7 @@ impl<B: RouteBackend> RouteSession<B> {
                     step: sweep_name(range),
                     source,
                 };
-                match self.backend.sweep_rules(range).await {
+                let removed = match self.backend.sweep_rules(range).await {
                     Ok(swept) => {
                         failures.extend(swept.failures.into_iter().map(failed));
                         swept.removed
@@ -429,18 +464,29 @@ impl<B: RouteBackend> RouteSession<B> {
                         failures.push(failed(source));
                         0
                     }
+                };
+                // The fallback rule of `auto-redirect` sits after the main table's.
+                for step in &self.plan.steps {
+                    if let Step::Rule(rule) = step
+                        && let RulePriority::Fixed(priority) = rule.priority
+                        && !range.holds(priority)
+                    {
+                        delete(&mut self.backend, step, &mut failures).await;
+                    }
                 }
+                removed
             }
         };
         (removed, failures)
     }
 
-    pub async fn teardown(mut self) -> Vec<RouteError> {
+    pub async fn teardown(mut self, owner: Option<&dyn SelfExclusion>) -> Vec<RouteError> {
         let mut failures = Vec::new();
         let at = self.plan.sweep_at();
-        self.undo(at..self.plan.steps.len(), &mut failures).await;
+        self.undo(at..self.plan.steps.len(), owner, &mut failures)
+            .await;
         failures.extend(self.clear_rules().await.1);
-        self.undo(0..at, &mut failures).await;
+        self.undo(0..at, owner, &mut failures).await;
         failures
     }
 }
@@ -456,112 +502,12 @@ async fn delete<B: RouteBackend>(backend: &mut B, step: &Step, failures: &mut Ve
 
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub mod fake {
-    use std::sync::{Arc, Mutex};
-
-    use super::*;
-
-    /// One policy rule on the fake host, and whether deleting it is refused.
-    #[derive(Clone, Copy, Debug)]
-    pub struct FakeRule {
-        pub priority: u32,
-        pub refuse: bool,
-    }
-
-    /// Holds the `at`-th operation of kind `op` after its effect is logged and before it
-    /// returns: `reached` fires, and it waits for `release`.
-    pub struct Gate {
-        pub op: Op,
-        pub at: usize,
-        pub reached: tokio::sync::Notify,
-        pub release: tokio::sync::Notify,
-    }
-
-    impl Gate {
-        pub fn new(op: Op, at: usize) -> Arc<Self> {
-            Arc::new(Gate {
-                op,
-                at,
-                reached: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            })
-        }
-    }
-
-    #[derive(Clone, Default)]
-    pub struct Recorder {
-        pub log: Arc<Mutex<Vec<(Op, String)>>>,
-        pub fail_add_at: Option<usize>,
-        pub fail_delete_of: Option<usize>,
-        pub rules: Arc<Mutex<Vec<FakeRule>>>,
-        pub unlisted: bool,
-        pub gate: Option<Arc<Gate>>,
-    }
-
-    #[async_trait]
-    impl RouteBackend for Recorder {
-        async fn apply(&mut self, op: Op, step: &Step) -> io::Result<()> {
-            let (index, fail) = {
-                let mut log = lock(&self.log);
-                let index = log.iter().filter(|(done, _)| *done == op).count();
-                log.push((op, step.describe()));
-                let fail = match op {
-                    Op::Add => self.fail_add_at == Some(index),
-                    Op::Delete => self.fail_delete_of == Some(index),
-                };
-                (index, fail)
-            };
-            if let Some(gate) = &self.gate
-                && gate.op == op
-                && gate.at == index
-            {
-                gate.reached.notify_one();
-                gate.release.notified().await;
-            }
-            if fail {
-                return Err(io::Error::other("boom"));
-            }
-            Ok(())
-        }
-
-        async fn sweep_rules(&mut self, priorities: RuleRange) -> io::Result<Swept> {
-            lock(&self.log).push((Op::Delete, sweep_name(priorities)));
-            if self.unlisted {
-                return Err(io::Error::from_raw_os_error(105));
-            }
-            sweep(&mut FakeTable(Arc::clone(&self.rules)), priorities).await
-        }
-    }
-
-    struct FakeTable(Arc<Mutex<Vec<FakeRule>>>);
-
-    #[async_trait]
-    impl RuleTable for FakeTable {
-        type Rule = u32;
-
-        async fn list(&mut self) -> io::Result<Vec<(u32, u32)>> {
-            Ok(lock(&self.0)
-                .iter()
-                .map(|rule| (rule.priority, rule.priority))
-                .collect())
-        }
-
-        async fn delete(&mut self, priority: u32) -> io::Result<bool> {
-            let mut rules = lock(&self.0);
-            let Some(at) = rules.iter().position(|rule| rule.priority == priority) else {
-                return Ok(false);
-            };
-            if rules.get(at).is_some_and(|rule| rule.refuse) {
-                return Err(io::Error::from_raw_os_error(1));
-            }
-            rules.remove(at);
-            Ok(true)
-        }
-    }
-}
+pub mod fake;
 
 #[cfg(test)]
 mod tests {
+    use concord_common::sync::lock;
+
     use super::fake::{FakeRule, Recorder};
     use super::*;
 
@@ -585,6 +531,7 @@ mod tests {
     fn dns() -> Step {
         Step::Dns {
             ifname: "tun0".into(),
+            if_index: 1,
             servers: vec!["198.18.0.2".parse().unwrap()],
         }
     }
@@ -653,7 +600,7 @@ mod tests {
         }
 
         let mut session = RouteSession::new(ApplyOnly, linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.source.kind(), io::ErrorKind::Unsupported);
     }
 
@@ -664,8 +611,8 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::Installed));
-        assert!(session.install().await.is_err());
-        assert!(session.teardown().await.is_empty());
+        assert!(session.install(None).await.is_err());
+        assert!(session.teardown(None).await.is_empty());
         assert_eq!(deletes(&recorder), ["route 10.0.0.0/8"]);
     }
 
@@ -673,8 +620,8 @@ mod tests {
     async fn windows_leaves_its_routes_to_the_adapter() {
         let recorder = Recorder::default();
         let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::WithDevice));
-        session.install().await.unwrap();
-        assert!(session.teardown().await.is_empty());
+        session.install(None).await.unwrap();
+        assert!(session.teardown(None).await.is_empty());
         assert_eq!(deletes(&recorder), ["dns on tun0"]);
     }
 
@@ -690,7 +637,7 @@ mod tests {
             index: 9,
         };
         let undo = |os| plan(os, &options, &iface).unwrap().route_undo;
-        assert_eq!(undo(Os::MacOs), RouteUndo::Installed);
+        assert_eq!(undo(Os::Mac), RouteUndo::Installed);
         assert_eq!(undo(Os::Windows), RouteUndo::WithDevice);
         assert_eq!(undo(Os::Linux), RouteUndo::Installed);
     }
@@ -703,7 +650,7 @@ mod tests {
             refuse: false,
         });
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let notes = session.install().await.unwrap();
+        let notes = session.install(None).await.unwrap();
         assert_eq!(notes, ["note", "removed 1 stale policy rules"]);
         let log: Vec<_> = lock(&recorder.log)
             .iter()
@@ -729,9 +676,9 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "route 20.0.0.0/8");
-        assert!(session.teardown().await.is_empty());
+        assert!(session.teardown(None).await.is_empty());
         assert_eq!(deletes(&recorder), ["rules 9000-9010", "route 10.0.0.0/8"]);
     }
 
@@ -739,9 +686,9 @@ mod tests {
     async fn rules_are_swept_once_and_only_with_a_sweep() {
         let recorder = Recorder::default();
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        session.install().await.unwrap();
+        session.install(None).await.unwrap();
         lock(&recorder.log).clear();
-        session.teardown().await;
+        session.teardown(None).await;
         assert_eq!(
             deletes(&recorder),
             [
@@ -754,8 +701,8 @@ mod tests {
 
         let recorder = Recorder::default();
         let mut session = RouteSession::new(recorder.clone(), unswept());
-        session.install().await.unwrap();
-        session.teardown().await;
+        session.install(None).await.unwrap();
+        session.teardown(None).await;
         assert_eq!(
             *lock(&recorder.log),
             [
@@ -774,7 +721,7 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), unswept());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rule 9000 V4 Table(2022)");
         assert!(adds(&recorder).is_empty());
     }
@@ -793,7 +740,7 @@ mod tests {
             },
         ]);
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rules 9000-9010");
         assert_eq!(err.source.raw_os_error(), Some(1));
         assert_eq!(adds(&recorder), ["route 10.0.0.0/8", "route 20.0.0.0/8"]);
@@ -811,10 +758,10 @@ mod tests {
             ..Recorder::default()
         };
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        let err = session.install().await.unwrap_err();
+        let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rules 9000-9010");
         assert_eq!(adds(&recorder), ["route 10.0.0.0/8", "route 20.0.0.0/8"]);
-        let failures = session.teardown().await;
+        let failures = session.teardown(None).await;
         let failed: Vec<_> = failures
             .iter()
             .map(|failure| failure.step.as_str())
@@ -887,7 +834,7 @@ mod tests {
         plan.steps.push(dns());
         plan.steps.push(route("20.0.0.0/8"));
         let mut session = RouteSession::new(recorder.clone(), plan);
-        let notes = session.install().await.unwrap();
+        let notes = session.install(None).await.unwrap();
         assert!(notes.iter().any(|note| note.starts_with("dns on tun0")));
         assert_eq!(adds(&recorder).len(), 3);
     }
@@ -903,13 +850,13 @@ mod tests {
             refuse: false,
         });
         let mut session = RouteSession::new(recorder.clone(), linux_like());
-        session.install().await.unwrap();
+        session.install(None).await.unwrap();
         lock(&recorder.rules).push(FakeRule {
             priority: 9006,
             refuse: true,
         });
         lock(&recorder.log).clear();
-        let failures = session.teardown().await;
+        let failures = session.teardown(None).await;
         let failed: Vec<_> = failures
             .iter()
             .map(|failure| failure.step.as_str())

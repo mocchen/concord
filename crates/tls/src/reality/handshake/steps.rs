@@ -18,7 +18,7 @@ use super::{
 };
 use crate::RealityOptions;
 use crate::error::refused;
-use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
+use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768, KeyShareKind};
 use crate::record_io::RecordIo;
 use crate::tls13::schedule::{
     CT_HANDSHAKE, HandshakeSecrets, Hash, RecordKey, Suite, finished_verify_data, handshake_secrets,
@@ -26,16 +26,10 @@ use crate::tls13::schedule::{
 use crate::tls13::wire::put_u24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JlsFallback {
-    Browser,
-    Native,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientAuthOutcome {
     Authenticated,
     RealityFallback,
-    JlsFallback(JlsFallback),
+    JlsFallback,
 }
 
 pub(crate) enum ClientHelloAuth {
@@ -60,6 +54,17 @@ pub(super) enum HelloMode<'a> {
 
 fn agree_x25519(private: &agreement::PrivateKey, peer: &[u8]) -> io::Result<[u8; 32]> {
     x25519_agree(private, peer).ok_or_else(|| refused("x25519 agreement failed"))
+}
+
+fn x25519_key() -> io::Result<(agreement::PrivateKey, [u8; 32])> {
+    let private = agreement::PrivateKey::generate(&X25519).map_err(|_| refused("x25519 keygen"))?;
+    let public = private
+        .compute_public_key()
+        .map_err(|_| refused("x25519 public key"))?
+        .as_ref()
+        .try_into()
+        .map_err(|_| refused("x25519 public key length"))?;
+    Ok((private, public))
 }
 
 fn write_session_id(message: &mut [u8], session_id: &[u8; SESSION_ID_LEN]) -> io::Result<()> {
@@ -89,20 +94,20 @@ impl HandshakeCore {
             HelloMode::Decoy { hybrid, .. } => (*hybrid, HelloAlpn::Standard(&self.alpn)),
         };
 
-        let x25519 =
-            agreement::PrivateKey::generate(&X25519).map_err(|_| refused("x25519 keygen"))?;
-        let x25519_public: [u8; 32] = x25519
-            .compute_public_key()
-            .map_err(|_| refused("x25519 public key"))?
-            .as_ref()
-            .try_into()
-            .map_err(|_| refused("x25519 public key length"))?;
+        let (x25519, x25519_public) = x25519_key()?;
         let mlkem = match hybrid {
             HybridShare::Enabled if self.spec.spec().offers_mlkem() => Some(
                 DecapsulationKey::generate(&ML_KEM_768).map_err(|_| refused("ml-kem keygen"))?,
             ),
             HybridShare::Enabled | HybridShare::Disabled => None,
         };
+        let own_key = mlkem.is_some()
+            && self
+                .spec
+                .spec()
+                .key_shares
+                .contains(&KeyShareKind::X25519MlKem768OwnKey);
+        let (hybrid_x25519, hybrid_x25519_public) = own_key.then(x25519_key).transpose()?.unzip();
         let mlkem_public = match &mlkem {
             Some(key) => Some(
                 key.encapsulation_key()
@@ -121,6 +126,7 @@ impl HandshakeCore {
                 alpn,
                 random: &random,
                 x25519_public: &x25519_public,
+                hybrid_x25519_public: hybrid_x25519_public.as_ref(),
                 mlkem_encapsulation_key: mlkem_public.as_ref().map(|key| key.as_ref()),
             },
         )?;
@@ -152,6 +158,7 @@ impl HandshakeCore {
             session_id,
             auth,
             x25519,
+            hybrid_x25519,
             mlkem,
         })
     }
@@ -166,6 +173,7 @@ pub(crate) struct Hello<'a> {
     session_id: [u8; SESSION_ID_LEN],
     auth: ClientHelloAuth,
     x25519: agreement::PrivateKey,
+    hybrid_x25519: Option<agreement::PrivateKey>,
     mlkem: Option<DecapsulationKey>,
 }
 
@@ -204,6 +212,7 @@ impl<'a> Hello<'a> {
             session_id,
             auth,
             x25519,
+            hybrid_x25519,
             mlkem,
         } = self;
         let server_hello_raw = read_server_hello(&mut io).await?;
@@ -228,7 +237,7 @@ impl<'a> Hello<'a> {
                     .map_err(|_| refused("ml-kem decapsulation failed"))?
                     .as_ref()
                     .to_vec();
-                let x_secret = agree_x25519(&x25519, x_share)?;
+                let x_secret = agree_x25519(hybrid_x25519.as_ref().unwrap_or(&x25519), x_share)?;
                 shared.extend_from_slice(&x_secret);
                 shared
             }
@@ -259,7 +268,6 @@ impl<'a> Hello<'a> {
             name,
             suite,
             hash,
-            group: server_hello.group,
             secrets,
             transcript,
             client_key,
@@ -290,7 +298,6 @@ pub(crate) struct Handshake<'a> {
     pub(super) name: &'a ServerName<'static>,
     pub(crate) suite: Suite,
     pub(crate) hash: Hash,
-    pub(super) group: u16,
     pub(crate) secrets: HandshakeSecrets,
     pub(crate) transcript: Vec<u8>,
     pub(crate) client_key: RecordKey,
