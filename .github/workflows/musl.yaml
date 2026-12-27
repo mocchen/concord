@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Package version override (empty: <cargo version>.dev<run number>)'
+        description: 'Package version override, X.Y.Z or X.Y.Z.N (empty: <cargo version>.dev<run number>)'
         required: false
         type: string
 
@@ -15,31 +15,25 @@ permissions:
 
 jobs:
   build:
-    name: Linux ${{ matrix.label }} musl
-    runs-on: ${{ matrix.os }}
+    name: Linux ${{ matrix.arch }} musl
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
 
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            zig_arch: aarch64-linux
-            zig_sha: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
-            label: arm64
-
-          - os: ubuntu-latest
+          - arch: x86_64
             target: x86_64-unknown-linux-musl
-            zig_arch: x86_64-linux
-            zig_sha: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
-            label: x86_64
+            host: x86_64-unknown-linux-gnu
+            sha256: faeaf3c7c377cb4351490988d9a1c8fed7d403a5b8066e5103af5d4dd96450fe
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            host: x86_64-unknown-linux-gnu
+            sha256: 7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad
 
     env:
       TARGET: ${{ matrix.target }}
-      ZIG_ARCH: ${{ matrix.zig_arch }}
-      ZIG_SHA: ${{ matrix.zig_sha }}
-      ZIG_VERSION: 0.17.1
 
     steps:
       - name: Checkout
@@ -47,35 +41,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compute package version
-        id: ver
+      - name: Resolve package version
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            python3 -I tool/publish.py --build-version >> "$GITHUB_ENV"
+            exit 0
+          fi
           base=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
           test -n "$base"
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
-            # Same rule as upstream release.yaml: v0.1.0 -> 0.1.0, v0.1.0+3 -> 0.1.0.3
-            tag="$GITHUB_REF_NAME"
-            if [[ "$tag" == "v$base" ]]; then
-              pkg="$base"
-            elif [[ "$tag" == "v$base+"* ]]; then
-              n="${tag#v$base+}"
-              [[ "$n" =~ ^[0-9]+$ ]] || { echo "bad build suffix in $tag" >&2; exit 1; }
-              pkg="$base.$n"
-            else
-              echo "tag $tag does not match v$base or v$base+N" >&2
-              exit 1
-            fi
-          elif [[ -n "$INPUT_VERSION" ]]; then
-            pkg="$INPUT_VERSION"
+          version="${INPUT_VERSION#v}"
+          if [[ -z "$version" ]]; then
+            product="$base"
+            asset="$base.dev${GITHUB_RUN_NUMBER}"
+          elif [[ "$version" =~ ^((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(\.[0-9]+)?$ ]]; then
+            product="${BASH_REMATCH[1]}"
+            asset="$version"
           else
-            pkg="$base.dev${GITHUB_RUN_NUMBER}"
+            echo "Expected version X.Y.Z or X.Y.Z.N, got '$INPUT_VERSION'" >&2
+            exit 1
           fi
-          echo "package=$pkg" >> "$GITHUB_OUTPUT"
-          echo "Package version: $pkg"
+          printf 'CONCORD_VERSION=%s\nASSET_VERSION=%s\n' "$product" "$asset" >> "$GITHUB_ENV"
+          echo "CONCORD_VERSION=$product"
+          echo "ASSET_VERSION=$asset"
 
       - name: Set up Go
         uses: ./.github/actions/go
@@ -83,234 +74,113 @@ jobs:
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle
 
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install build dependencies
+      - name: Install musl toolchain
         shell: bash
-        run: |
-          set -eux
-
-          sudo apt-get update
-
-          sudo apt-get install -y --no-install-recommends \
-            libclang-dev \
-            clang \
-            pkg-config \
-            make \
-            cmake \
-            binutils \
-            file
-
-          libclang=$(find /usr/lib \
-            \( -name 'libclang.so' -o -name 'libclang.so.*' \) \
-            2>/dev/null | head -n 1)
-
-          test -n "$libclang"
-
-          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
-
-      - name: Install Zig and musl wrappers
-        shell: bash
-        run: |
-          set -eux
-
-          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" \
-            "https://ziglang.org/download/$ZIG_VERSION/zig-$ZIG_ARCH-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
-
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-
-          # crates/tsnet/build.rs starts `go build` with env_clear() and does
-          # not pass RUNNER_TEMP or ZIG_ARCH. Bake every path and the target
-          # triple into the wrapper so it needs no environment at runtime.
-          zig_bin="$RUNNER_TEMP/zig/zig"
-          target_triple="${ZIG_ARCH}-musl"
-          cache_dir="$RUNNER_TEMP/zig-cache"
-          global_cache_dir="$RUNNER_TEMP/zig-cache-global"
-          mkdir -p "$cache_dir" "$global_cache_dir"
-
-          make_wrapper() {
-            local out="$1" mode="$2"
-            cat > "$out" <<EOF
-          #!/bin/bash
-          set -eu
-          args=()
-          while [ \$# -gt 0 ]; do
-            case "\$1" in
-              --target=*|-target=*) shift ;;
-              --target|-target) shift 2 ;;
-              # rustc adds -mfix-cortex-a53-843419 for aarch64; Zig rejects both
-              # the driver flag and the -Wl form ("unsupported option"), and
-              # rustc only retries on "unknown/unrecognized option".
-              *fix-cortex-a53-843419*) shift ;;
-              # rustc passes its own musl self-contained crt objects, and Zig
-              # adds its own crt1.o too -> duplicate _start/_start_c.
-              *self-contained*crt*.o) shift ;;
-              # Zig provides the musl libc; rustc's -lc is redundant and can
-              # pull in the wrong one.
-              -lc) shift ;;
-              *) args+=("\$1"); shift ;;
-            esac
-          done
-          export ZIG_LOCAL_CACHE_DIR="$cache_dir"
-          export ZIG_GLOBAL_CACHE_DIR="$global_cache_dir"
-          if [ "\${#args[@]}" -gt 0 ]; then
-            exec "$zig_bin" $mode -target "$target_triple" "\${args[@]}"
-          else
-            exec "$zig_bin" $mode -target "$target_triple"
-          fi
-          EOF
-            chmod +x "$out"
-          }
-
-          make_wrapper "$RUNNER_TEMP/musl-cc" cc
-          make_wrapper "$RUNNER_TEMP/musl-cxx" c++
-
-          echo "=== musl C compiler ==="
-          "$RUNNER_TEMP/musl-cc" -dumpmachine
-
-          echo "=== musl C++ compiler ==="
-          "$RUNNER_TEMP/musl-cxx" -dumpmachine
-
-          # Smoke-test with the same flags rustc passes for aarch64, and with
-          # a cleared environment like the one go build gives cgo.
-          echo 'int main(void) { return 0; }' > /tmp/musl-test.c
-          env -i HOME="$HOME" PATH="/usr/bin:/bin" TMPDIR=/tmp \
-            "$RUNNER_TEMP/musl-cc" -O3 -fPIC --target=aarch64-unknown-linux-musl \
-            -mfix-cortex-a53-843419 -Wl,--fix-cortex-a53-843419 \
-            /tmp/musl-test.c -o /tmp/musl-test-c
-          file /tmp/musl-test-c
-
-          printf '#include <vector>\nint main() { std::vector<int> v; return (int)v.size(); }\n' \
-            > /tmp/musl-test.cc
-          env -i HOME="$HOME" PATH="/usr/bin:/bin" TMPDIR=/tmp \
-            "$RUNNER_TEMP/musl-cxx" -O3 -fPIC --target=aarch64-unknown-linux-musl \
-            -mfix-cortex-a53-843419 /tmp/musl-test.cc -o /tmp/musl-test-cxx
-          file /tmp/musl-test-cxx
-
-      - name: Configure musl toolchain
-        shell: bash
-        run: |
-          set -eux
-
-          tri=${TARGET//-/_}
-          upper=$(echo "$TARGET" | tr 'a-z-' 'A-Z_')
-
-          {
-            echo "CC_${tri}=$RUNNER_TEMP/musl-cc"
-            echo "CXX_${tri}=$RUNNER_TEMP/musl-cxx"
-            echo "CARGO_TARGET_${upper}_LINKER=$RUNNER_TEMP/musl-cc"
-          } >> "$GITHUB_ENV"
-
-          echo "Target: $TARGET"
-          echo "C compiler: $RUNNER_TEMP/musl-cc"
-          echo "C++ compiler: $RUNNER_TEMP/musl-cxx"
-
-      - name: Add Rust musl target
-        shell: bash
+        env:
+          SHA256: ${{ matrix.sha256 }}
         run: |
           set -eux
           rustup target add "$TARGET"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o tools.tar.xz "https://github.com/cross-tools/musl-cross/releases/download/20261001/$TARGET.tar.xz"
+          echo "$SHA256  tools.tar.xz" | sha256sum -c -
+          tar -xf tools.tar.xz
+          echo "$PWD/$TARGET/bin" >> "$GITHUB_PATH"
+          key=${TARGET//-/_}
+          {
+            echo "CC_$key=$TARGET-gcc"
+            echo "CXX_$key=$TARGET-g++"
+            echo "AR_$key=$TARGET-ar"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=$PWD/$TARGET/$TARGET/sysroot"
+            echo "CARGO_TARGET_${key^^}_LINKER=$TARGET-gcc"
+            # Static musl cannot load the Tailscale library. Link musl dynamically
+            # and ship the library beside the core in the archive.
+            echo "CARGO_TARGET_${key^^}_RUSTFLAGS=-Ctarget-feature=-crt-static"
+          } >> "$GITHUB_ENV"
 
-      - name: Build release core (linux-musl)
+      - name: Build release on Unix
         shell: bash
         env:
-          CONCORD_TSNET_REQUIRED: "1"
+          RUST_HOST: ${{ matrix.host }}
           JEMALLOC_SYS_WITH_LG_PAGE: "12"
         run: |
           set -eux
+          rustc -vV | tr -d '\r' | grep -Fx "host: $RUST_HOST"
+          cargo run --locked -p xtask -- dist --target "$TARGET" --out dist
 
-          cargo build \
-            --release \
-            --locked \
-            --target "$TARGET" \
-            -p concord-desktop \
-            --features jemalloc
-
-      - name: Inspect binary
+      - name: Package
         shell: bash
         run: |
           set -eux
-
-          BIN="target/$TARGET/release/concord"
-
-          test -f "$BIN"
-
-          echo "=== Binary information ==="
-          file "$BIN"
-          ls -lh "$BIN"
-
-          echo "=== ELF header ==="
-          readelf -h "$BIN"
-
-          echo "=== ELF program headers ==="
-          readelf -l "$BIN"
-
-          echo "=== Dynamic dependencies ==="
-          readelf -d "$BIN" || true
-
-          if readelf -l "$BIN" | grep -q 'INTERP'; then
-            echo "::warning::Binary has a dynamic interpreter."
-          else
-            echo "No dynamic interpreter found."
-          fi
-
-      - name: Prepare build artifacts
-        shell: bash
-        run: |
-          set -eux
-
-          BIN="target/$TARGET/release/concord"
-          VERSION="${{ steps.ver.outputs.package }}"
-          NAME="concord-v${VERSION}-linux-${{ matrix.label }}-musl"
-          mkdir -p dist
-
-          cp "$BIN" "dist/$NAME"
-
+          jq -e --arg version "$CONCORD_VERSION" '.version == $version' dist/dist.json
+          core=$(jq -er '.core.file' dist/dist.json | tr -d '\r')
+          tsnet=$(jq -er '.tsnet.file' dist/dist.json | tr -d '\r')
+          members=("$core" "$tsnet" dist.json LICENSE THIRD_PARTY_NOTICES.md)
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          diff <(printf '%s\n' "${members[@]}" | LC_ALL=C sort) <(find dist -mindepth 1 -maxdepth 1 | sed 's|^dist/||' | LC_ALL=C sort)
+          mkdir archives
           cd dist
-
-          sha256sum "$NAME" > "$NAME.sha256"
-
-          echo "=== Build artifacts ==="
-          ls -lh
-          cat "$NAME.sha256"
+          asset="../archives/concord-v$ASSET_VERSION-$TARGET"
+          COPYFILE_DISABLE=1 tar -czf "$asset.tar.gz" "${members[@]}"
+          cp "$core" "$asset"
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: concord-v${{ steps.ver.outputs.package }}-linux-${{ matrix.label }}-musl
-          path: dist/*
+          name: archive-${{ matrix.target }}
+          path: archives/*
           if-no-files-found: error
-          compression-level: 6
-          retention-days: 30
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -eux
+          tars=(concord-*.tar.gz)
+          set -- "${tars[@]}" "${tars[@]%.tar.gz}"
+          test "$#" -eq 4
+          sha256sum "$@" > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums
+          path: SHA256SUMS
+          if-no-files-found: error
 
   release:
-    name: GitHub Release
+    name: publish release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: checksums
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
 
     steps:
-      - name: Download musl artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: concord-v*-linux-*-musl
+          pattern: archive-*
+          path: release-assets
           merge-multiple: true
-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checksums
+          path: release-assets
       - name: Create release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
-          ls -lh
+          cd release-assets
+          test "$(wc -l < SHA256SUMS)" -eq 4
+          sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes "Linux musl builds. Unsigned." concord-*
+            --title "$GITHUB_REF_NAME" --notes "Linux musl builds. Unsigned." concord-* SHA256SUMS
