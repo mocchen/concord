@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use concord_common::{Address, DnsMode};
@@ -132,17 +131,11 @@ impl<'a> Builder<'a> {
                 };
                 let failed = |err| unbuilt(up, err);
                 let h3_only = secure && params.is_true("h3");
-                let h3_target = || DohTarget {
-                    secure,
-                    host: target.host.clone(),
-                    port: target.port,
-                    path: target.path.clone(),
-                };
                 if h3_only {
                     Arc::new(Doh3Client::new(target, connector, &params).map_err(failed)?)
                 } else if secure && self.prefer_h3 {
                     let h3 = Arc::new(
-                        Doh3Client::new(h3_target(), Arc::clone(&connector), &params)
+                        Doh3Client::new(target.clone(), Arc::clone(&connector), &params)
                             .map_err(failed)?,
                     );
                     let h2 = Arc::new(DohClient::new(target, connector, &params).map_err(failed)?);
@@ -435,7 +428,6 @@ impl Resolver {
                 direct: None,
                 hosts,
                 enhancer,
-                ipv6: AtomicBool::new(deps.ipv6),
                 clients: builder.all,
                 system,
                 dial: builder.shared,
@@ -500,7 +492,6 @@ impl Resolver {
             default,
             hosts,
             enhancer,
-            ipv6: AtomicBool::new(deps.ipv6),
             clients: builder.all,
             system,
             dial: builder.shared,
