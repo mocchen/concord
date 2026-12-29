@@ -68,9 +68,6 @@ jobs:
           echo "CONCORD_VERSION=$product"
           echo "ASSET_VERSION=$asset"
 
-      - name: Set up Go
-        uses: ./.github/actions/go
-
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle
 
@@ -93,9 +90,6 @@ jobs:
             echo "AR_$key=$TARGET-ar"
             echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=$PWD/$TARGET/$TARGET/sysroot"
             echo "CARGO_TARGET_${key^^}_LINKER=$TARGET-gcc"
-            # Static musl cannot load the Tailscale library. Link musl dynamically
-            # and ship the library beside the core in the archive.
-            echo "CARGO_TARGET_${key^^}_RUSTFLAGS=-Ctarget-feature=-crt-static"
           } >> "$GITHUB_ENV"
 
       - name: Build release on Unix
@@ -114,8 +108,7 @@ jobs:
           set -eux
           jq -e --arg version "$CONCORD_VERSION" '.version == $version' dist/dist.json
           core=$(jq -er '.core.file' dist/dist.json | tr -d '\r')
-          tsnet=$(jq -er '.tsnet.file' dist/dist.json | tr -d '\r')
-          members=("$core" "$tsnet" dist.json LICENSE THIRD_PARTY_NOTICES.md)
+          members=("$core" dist.json LICENSE THIRD_PARTY_NOTICES.md)
           cp LICENSE THIRD_PARTY_NOTICES.md dist/
           diff <(printf '%s\n' "${members[@]}" | LC_ALL=C sort) <(find dist -mindepth 1 -maxdepth 1 | sed 's|^dist/||' | LC_ALL=C sort)
           mkdir archives
