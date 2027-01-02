@@ -541,8 +541,14 @@ impl AsyncUdpSocket for WrappedSocket {
                 Self::send_raw(&*socket, transmit, to, &scratch, None)
             }
             Obfs::Gecko(gecko) => {
+                let mut scratch = lock(&self.scratch);
+                scratch.clear();
+                if lock(gecko).seal_whole(transmit.contents, &mut scratch) {
+                    return Self::send_raw(&*socket, transmit, to, &scratch, None);
+                }
+                drop(scratch);
                 let mut datagrams = Vec::new();
-                lock(gecko).seal(transmit.contents, &mut datagrams);
+                lock(gecko).seal_fragments(transmit.contents, &mut datagrams);
                 for (index, datagram) in datagrams.iter().enumerate() {
                     match Self::send_raw(&*socket, transmit, to, datagram, None) {
                         Ok(()) => {}
@@ -611,7 +617,11 @@ mod tests {
     use tokio::sync::oneshot::{self, error::TryRecvError};
 
     use super::*;
-    use crate::obfs::{Salamander, WeChat, XPlus};
+    use crate::obfs::{GeckoOptions, Salamander, WeChat, XPlus};
+
+    fn gecko() -> Gecko {
+        Gecko::new(&GeckoOptions::new(b"pw".to_vec(), 0, 0).unwrap())
+    }
 
     const PAUSED_RECV_LIMIT: Duration = Duration::from_secs(1);
     const REAL_RECV_LIMIT: Duration = Duration::from_secs(5);
@@ -1344,7 +1354,7 @@ mod tests {
         let send = |kind| {
             let socket = WrappedSocket::new(
                 Arc::new(OneThenFails(kind, AtomicUsize::new(0))),
-                Obfs::Gecko(Mutex::new(Gecko::new(b"pw", 0, 0).unwrap())),
+                Obfs::Gecko(Mutex::new(gecko())),
                 None,
                 &concord_common::Tasks::current(Default::default(), Default::default()),
             );
@@ -1364,7 +1374,6 @@ mod tests {
     #[tokio::test]
     async fn coalesced_datagrams_open_side_by_side_with_a_short_last_one() {
         let data: Vec<u8> = (0..4300).map(|i| (i % 251) as u8 & 0x7f).collect();
-        let gecko = || Gecko::new(b"pw", 0, 0).unwrap();
         let seal = |index| -> Option<Box<dyn Seal>> {
             match index {
                 0 => Some(Box::new(Salamander::new(b"pw"))),
@@ -1383,9 +1392,7 @@ mod tests {
                     match seal(index) {
                         Some(seal) => seal.seal(payload, &mut sealed),
                         None => {
-                            let mut datagrams = Vec::new();
-                            gecko().seal(payload, &mut datagrams);
-                            sealed = datagrams.concat();
+                            assert!(gecko().seal_whole(payload, &mut sealed));
                         }
                     }
                     stride = stride.max(sealed.len());

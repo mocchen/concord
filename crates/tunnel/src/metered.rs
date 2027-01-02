@@ -226,6 +226,10 @@ impl PacketSession for MeteredSession {
         self.inner.headroom()
     }
 
+    fn has_one_destination(&self) -> bool {
+        self.inner.has_one_destination()
+    }
+
     fn close(&self) {
         self.inner.close();
     }
@@ -290,7 +294,7 @@ mod tests {
             false,
             0,
         ));
-        MeteredSession::new(inner, table.register(record, 0), aimed)
+        MeteredSession::new(inner, table.register(record), aimed)
     }
 
     /// Refuses its first two polls, then keeps where each payload lay and went, with the exit

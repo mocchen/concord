@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use concord_common::plugin::SimpleObfsMode;
 use concord_common::serve::{
     DatagramSeal, DatagramService, InboundCx, Opened, Peer, ServeFuture, StreamService,
 };
 use concord_common::{Address, BoxStream, ClockOffset, InboundKind, PacketBuf, PeekedStream};
 use concord_config::listener::SsServer;
-use concord_transport::{ObfsMode, wrap_simple_obfs_server};
+use concord_transport::wrap_simple_obfs_server;
 use shadowsocks::config::{ServerType, ServerUser, ServerUserManager};
 use shadowsocks::context::{Context as SsContext, SharedContext};
 use shadowsocks::crypto::{CipherCategory, CipherKind};
@@ -25,7 +26,7 @@ use tokio::net::TcpStream;
 
 use super::front::AuthFront;
 use super::mux::{Mux, MuxServe};
-use super::{ServerError, bounded, flows, obfs_mode, user};
+use super::{ServerError, bounded, flows, user};
 use crate::ss::crypto::{ServerStream, SsKey, parse_method};
 use crate::ss::udp::wire::{
     self as udp, Cipher2022, EcbKey, Header2022, Legacy, Open2022, PacketIds, Scheme, Seal2022,
@@ -49,27 +50,28 @@ enum Keys {
         udp: OneUdp,
     },
     /// Legacy AEAD users: nothing in a request names its user, so each key is tried.
-    Tried(Vec<(Option<Arc<str>>, Bytes)>),
+    Tried(Vec<(Option<Arc<str>>, Arc<Stateless>)>),
     /// AEAD-2022 identity headers name the user under the server's PSK.
     Identified {
         psk: Bytes,
         ecb: EcbKey,
         manager: Arc<ServerUserManager>,
+        /// The users' keys and names by identity hash.
+        users: HashMap<Bytes, (Bytes, Option<Arc<str>>)>,
     },
 }
 
 /// What the one key's datagrams open with beyond the key itself.
 enum OneUdp {
-    Legacy(Legacy),
+    Legacy(Arc<Stateless>),
     Aes(EcbKey),
     Chacha(Box<Cipher2022>),
 }
 
 pub(super) struct Ss {
     kind: CipherKind,
-    context: SharedContext,
     keys: Keys,
-    simple_obfs: Option<ObfsMode>,
+    simple_obfs: Option<SimpleObfsMode>,
     kept: Arc<Kept>,
     mux: Arc<MuxServe>,
     clock: Arc<ClockOffset>,
@@ -116,7 +118,11 @@ pub(super) fn build(
             Scheme::Chacha2022 => {
                 OneUdp::Chacha(Box::new(Cipher2022::new(kind, &raw, 0).map_err(invalid)?))
             }
-            Scheme::Legacy(scheme) => OneUdp::Legacy(scheme),
+            Scheme::Legacy(scheme) => OneUdp::Legacy(Arc::new(Stateless {
+                kind,
+                scheme,
+                key: raw.clone(),
+            })),
         };
         Keys::One { key: raw, udp }
     } else {
@@ -125,7 +131,14 @@ pub(super) fn build(
                 server
                     .users
                     .iter()
-                    .map(|(name, password)| Ok((user(name), key(password)?)))
+                    .map(|(name, password)| {
+                        let stateless = Stateless {
+                            kind,
+                            scheme: Legacy::Aead,
+                            key: key(password)?,
+                        };
+                        Ok((user(name), Arc::new(stateless)))
+                    })
                     .collect::<Result<_, ServerError>>()?,
             ),
             CipherCategory::Aead => {
@@ -136,6 +149,7 @@ pub(super) fn build(
             }
             CipherCategory::Aead2022 if scheme == Scheme::Aes2022 => {
                 let mut manager = ServerUserManager::new();
+                let mut users = HashMap::new();
                 for (name, password) in &server.users {
                     let entry =
                         ServerUser::with_encoded_key(name.as_str(), password).map_err(|err| {
@@ -146,6 +160,10 @@ pub(super) fn build(
                             "shadowsocks: user {name}: invalid key length"
                         )));
                     }
+                    users.insert(
+                        entry.clone_identity_hash(),
+                        (Bytes::copy_from_slice(entry.key()), user(name)),
+                    );
                     manager.add_user(entry);
                 }
                 let psk = key(&server.password)?;
@@ -155,6 +173,7 @@ pub(super) fn build(
                     psk,
                     ecb,
                     manager: Arc::new(manager),
+                    users,
                 }
             }
             _ => {
@@ -165,11 +184,9 @@ pub(super) fn build(
             }
         }
     };
-    let context = kept.context.clone();
-    let simple_obfs = server.simple_obfs.map(obfs_mode);
+    let simple_obfs = server.simple_obfs;
     Ok(Arc::new(Ss {
         kind,
-        context,
         keys,
         simple_obfs,
         kept: kept.clone(),
@@ -182,14 +199,15 @@ impl Ss {
     /// The key whose first length chunk opens, with what the trial read.
     async fn tried(
         &self,
-        users: &[(Option<Arc<str>>, Bytes)],
+        users: &[(Option<Arc<str>>, Arc<Stateless>)],
         stream: &mut BoxStream,
     ) -> Option<(Option<Arc<str>>, Bytes, Vec<u8>)> {
         let salt = self.kind.salt_len();
         let mut head = vec![0u8; salt + 2 + self.kind.tag_len()];
         stream.read_exact(&mut head).await.ok()?;
         let (nonce, chunk) = head.split_at(salt);
-        users.iter().find_map(|(name, key)| {
+        users.iter().find_map(|(name, user)| {
+            let key = &user.key;
             let mut trial = chunk.to_vec();
             let mut cipher = shadowsocks::crypto::v1::Cipher::new(self.kind, key, nonce);
             cipher
@@ -204,19 +222,23 @@ impl Ss {
     ) -> Option<(ServerStream<BoxStream>, Address, Option<Arc<str>>)> {
         let (mut server, named) = match &self.keys {
             Keys::One { key, .. } => (
-                ProxyServerStream::from_stream(self.context.clone(), stream, self.kind, key),
+                ProxyServerStream::from_stream(self.kept.context.clone(), stream, self.kind, key),
                 None,
             ),
             Keys::Tried(users) => {
                 let (name, key, head) = self.tried(users, &mut stream).await?;
                 let replayed: BoxStream = Box::new(PeekedStream::new(head, stream));
-                let server =
-                    ProxyServerStream::from_stream(self.context.clone(), replayed, self.kind, &key);
+                let server = ProxyServerStream::from_stream(
+                    self.kept.context.clone(),
+                    replayed,
+                    self.kind,
+                    &key,
+                );
                 (server, name)
             }
             Keys::Identified { psk, manager, .. } => (
                 ProxyServerStream::from_stream_with_user_manager(
-                    self.context.clone(),
+                    self.kept.context.clone(),
                     stream,
                     self.kind,
                     psk,
@@ -404,6 +426,18 @@ struct Stateless {
     key: Bytes,
 }
 
+impl Stateless {
+    fn open(self: &Arc<Self>, packet: &mut PacketBuf, name: Option<&Arc<str>>) -> Option<Opened> {
+        let dst = udp::open_stateless(self.kind, self.scheme, &self.key, packet).ok()?;
+        Some(Opened {
+            dst: normalize_dst(dst),
+            user: name.cloned(),
+            seal: self.clone(),
+            conn: 0,
+        })
+    }
+}
+
 impl DatagramSeal for Stateless {
     fn seal(&self, payload: &[u8], from: &Address) -> io::Result<PacketBuf> {
         udp::seal_stateless(self.kind, self.scheme, &self.key, payload, from)
@@ -463,27 +497,6 @@ impl DatagramService for SsDatagrams {
 }
 
 impl SsDatagrams {
-    /// A packet under a key with no session state.
-    fn stateless(
-        &self,
-        scheme: Legacy,
-        key: Bytes,
-        name: Option<Arc<str>>,
-        dst: Address,
-    ) -> Opened {
-        let ss = &self.0;
-        Opened {
-            dst: normalize_dst(dst),
-            user: name,
-            seal: Arc::new(Stateless {
-                kind: ss.kind,
-                scheme,
-                key,
-            }),
-            conn: 0,
-        }
-    }
-
     fn open_at(
         &self,
         packet: &mut PacketBuf,
@@ -497,18 +510,15 @@ impl SsDatagrams {
         };
         let (opened, client, key, name, idle_now) = match &ss.keys {
             Keys::One {
-                key,
-                udp: OneUdp::Legacy(scheme),
-            } => {
-                let dst = udp::open_stateless(ss.kind, *scheme, key, packet).ok()?;
-                return Some(self.stateless(*scheme, key.clone(), None, dst));
-            }
+                udp: OneUdp::Legacy(stateless),
+                ..
+            } => return stateless.open(packet, None),
             Keys::Tried(users) => {
-                return users.iter().find_map(|(name, key)| {
+                return users.iter().find_map(|(name, stateless)| {
                     let mut trial = PacketBuf::from_slice(packet.as_slice());
-                    let dst = udp::open_stateless(ss.kind, Legacy::Aead, key, &mut trial).ok()?;
+                    let opened = stateless.open(&mut trial, name.as_ref())?;
                     *packet = trial;
-                    Some(self.stateless(Legacy::Aead, key.clone(), name.clone(), dst))
+                    Some(opened)
                 });
             }
             Keys::One {
@@ -530,18 +540,17 @@ impl SsDatagrams {
                 let opened = udp::open_2022_chacha(&params(now), cipher, packet).ok()?;
                 (opened, None, key.clone(), None, idle_now)
             }
-            Keys::Identified { ecb, manager, .. } => {
+            Keys::Identified { ecb, users, .. } => {
                 let (now, idle_now) = times();
                 let hash = take_identity(ecb, packet)?;
                 let mut name = None;
                 let (opened, cipher, key) = udp::open_2022_aes(&params(now), ecb, packet, |ids| {
-                    let found = manager
-                        .clone_user_by_hash(&hash)
+                    let (key, found) = users
+                        .get(&hash[..])
                         .ok_or_else(|| invalid_data("invalid user"))?;
-                    let key = Bytes::copy_from_slice(found.key());
-                    let cached = self.cached_cipher(ids, &key, idle_now)?;
-                    name = user(found.name());
-                    Ok((key, cached))
+                    let cached = self.cached_cipher(ids, key, idle_now)?;
+                    name = found.clone();
+                    Ok((key.clone(), cached))
                 })
                 .ok()?;
                 (opened, Some(cipher), key, name, idle_now)

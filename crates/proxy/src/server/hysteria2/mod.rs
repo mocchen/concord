@@ -19,7 +19,9 @@ use bytes::Bytes;
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_common::{Address, InboundKind};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
-use concord_quic::{Brutal, ObfsSpec, QuicStream, Sessions, SwitchFactory, bbr_window};
+use concord_quic::{
+    Brutal, GeckoOptions, ObfsSpec, QuicStream, Sessions, SwitchFactory, bbr_window,
+};
 use concord_transport::server::stamp_date;
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicServerConfig;
@@ -84,14 +86,14 @@ impl Hysteria2 {
                 password,
                 min_packet_size,
                 max_packet_size,
-            } => ObfsSpec::Gecko {
-                password: password.as_bytes().to_vec(),
-                min: *min_packet_size,
-                max: *max_packet_size,
-            },
+            } => GeckoOptions::new(
+                password.as_bytes().to_vec(),
+                *min_packet_size,
+                *max_packet_size,
+            )
+            .map(ObfsSpec::Gecko)
+            .map_err(|err| ServerError::Invalid(err.to_string()))?,
         };
-        obfs.check()
-            .map_err(|err| ServerError::Invalid(err.to_string()))?;
         let realm = server
             .realm
             .as_deref()
@@ -271,7 +273,7 @@ struct Conn {
     controllers: Arc<SwitchFactory>,
     /// Whether and as whom the connection authenticated; the first stands.
     auth: watch::Sender<Auth>,
-    sessions: Sessions<String>,
+    sessions: Sessions,
 }
 
 impl Conn {
@@ -467,8 +469,7 @@ impl Conn {
                 self.cx.clone(),
             ));
         }
-        self.sessions
-            .deliver(id, message.into_fragment(), |addr| Address::parse(&addr));
+        self.sessions.deliver(id, message.into_fragment());
     }
 }
 

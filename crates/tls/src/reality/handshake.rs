@@ -29,7 +29,6 @@ use crate::tls13::schedule::{
 };
 #[cfg(test)]
 use crate::tls13::share::MLKEM768_CIPHERTEXT_LEN;
-use crate::tls13::stream::Tls13Stream;
 use crate::tls13::wire::{
     Cursor, EXT_ALPN, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS,
     Extensions, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
@@ -109,17 +108,8 @@ async fn read_server_hello(io: &mut RecordIo<BoxStream>) -> io::Result<Vec<u8>> 
         match record.header.first().copied() {
             Some(20) if record.body == [1] => continue,
             Some(21) => return Err(alert_error(&record.body)),
-            Some(22) => {
-                if hello.is_empty()
-                    && let Some(&[_, a, b, c]) = record.body.first_chunk::<4>()
-                {
-                    let len = (usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c);
-                    if record.body.len() == 4 + len {
-                        return Ok(record.body);
-                    }
-                }
-                hello.extend_from_slice(&record.body);
-            }
+            Some(22) if hello.is_empty() => hello = record.body,
+            Some(22) => hello.extend_from_slice(&record.body),
             _ => return Err(invalid_data("TLS: expected a handshake record")),
         }
         if let Some(&[_, a, b, c]) = hello.first_chunk::<4>() {
@@ -467,12 +457,13 @@ impl RealityClient {
     pub(crate) fn new(
         options: RealityOptions,
         fingerprint: Option<ClientFingerprint>,
-        alpn: Vec<String>,
         trust: Arc<TrustStore>,
         tasks: &Option<Tasks>,
     ) -> Result<Self, TlsError> {
         let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
-        let core = HandshakeCore::build(fingerprint, alpn, policy)?;
+        // mihomo's REALITY hello carries the uTLS preset's ALPN whatever the node or
+        // its network asks for.
+        let core = HandshakeCore::build(fingerprint, Vec::new(), policy)?;
         let browser = browser_for(core.spec.spec(), tasks);
         Ok(Self {
             auth: ClientAuth::Reality(options),
@@ -529,7 +520,7 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
-    ) -> io::Result<Tls13Stream> {
+    ) -> io::Result<RecordStream> {
         let run = self.connect_tls13(io, name);
         match &self.auth {
             ClientAuth::Jls(_) => tokio::time::timeout(crate::jls::HANDSHAKE_TIMEOUT, run)
@@ -544,11 +535,10 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
-    ) -> io::Result<Tls13Stream> {
+    ) -> io::Result<RecordStream> {
         let hello = self.hello(name, self.core.policy.now().as_secs())?;
         let Handshake {
             io,
-            name,
             suite,
             hash,
             secrets,
@@ -560,7 +550,7 @@ impl RealityClient {
         let (client_secret, server_secret) =
             application_secrets(hash, &secrets.master, &transcript);
         let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
-        let stream = Tls13Stream::new(RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()));
+        let stream = RecordStream::new(io, keys, alpn, Vec::new(), Vec::new());
         match outcome {
             ClientAuthOutcome::Authenticated => Ok(stream),
             ClientAuthOutcome::JlsFallback => {
@@ -1147,7 +1137,6 @@ mod tests {
                     support_x25519mlkem768: false,
                 },
                 Some(fingerprint),
-                Vec::new(),
                 trust.clone(),
                 &None,
             )

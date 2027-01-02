@@ -8,11 +8,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::crypto::Aead;
 use super::mask::{HeaderMask, MaskedRead, MaskedWrite};
-use super::wire::{IV_LEN, RECORD_HEADER_LEN, record_body_len};
+use super::wire::{IV_LEN, RECORD_HEADER_LEN, TAG_LEN, record_body_len};
 use super::{Client, invalid};
 
 const MAX_PLAINTEXT: usize = 8192;
-const TAG_LEN: usize = 16;
 
 pub(super) struct Session {
     pub(super) united: Arc<[u8]>,
@@ -134,9 +133,6 @@ impl EncryptedRead {
     pub(crate) fn raw_mut(&mut self) -> &mut (dyn AsyncRead + Send + Unpin + 'static) {
         self.wire = Vec::new();
         &mut self.io
-    }
-    pub(crate) fn has_pending_plaintext(&self) -> bool {
-        matches!(self.state, ReadState::Plain) && self.position < self.plain_len
     }
     pub(crate) fn drain_plaintext(&mut self, out: &mut Vec<u8>) {
         if matches!(self.state, ReadState::Plain) {

@@ -14,6 +14,7 @@ use concord_config::mitm::modules::{AppliedModule, ModuleSpec, compose};
 
 use crate::config::{Config, ParseEnv};
 use crate::heads::Heads;
+use crate::pattern::Pattern;
 use crate::rules::Rules;
 use crate::rules::index::UrlIndex;
 use crate::script::ScriptHost;
@@ -25,7 +26,7 @@ fn stored_name(url: &str) -> String {
     format!("r{id:016x}")
 }
 
-fn corpus_rules(resources: &Path) -> Rules {
+fn corpus_rules(resources: &Path) -> Arc<Rules> {
     let dir = std::env::var_os("CONCORD_MODULE_CORPUS").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/tests/data/modules"),
         PathBuf::from,
@@ -81,6 +82,8 @@ fn corpus_rules(resources: &Path) -> Rules {
         resources: crate::rules::ResourceDir::from_dir(resources),
         scripts: Arc::new(ScriptHost::default()),
         ceilings: None,
+        reclaims_memory: false,
+        room: crate::shortage::Room::new(None),
         regexes: Arc::default(),
     };
     let started = Instant::now();
@@ -96,7 +99,50 @@ fn corpus_rules(resources: &Path) -> Rules {
         started.elapsed().as_secs_f64() * 1e3
     );
     let Config { rules, .. } = config;
-    rules
+    rules.held().unwrap()
+}
+
+impl UrlIndex {
+    fn heap_bytes(&self) -> usize {
+        self.literals.heap_bytes() + self.regex_set_owners.capacity() * std::mem::size_of::<usize>()
+    }
+}
+
+/// Each list with its length and an index of its own.
+fn lists(rules: &Rules) -> [(&'static str, usize, UrlIndex); 6] {
+    fn list<'p>(
+        name: &'static str,
+        patterns: impl Iterator<Item = Option<&'p Pattern>>,
+    ) -> (&'static str, usize, UrlIndex) {
+        let patterns: Vec<_> = patterns.collect();
+        (name, patterns.len(), UrlIndex::new(patterns))
+    }
+    [
+        list(
+            "url-rewrite",
+            rules.url_rewrites.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "header-rewrite",
+            rules.header_rewrites.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "body-rewrite",
+            rules.body_rewrites.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "map-local",
+            rules.map_locals.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "request-mock",
+            rules.request_mocks.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "script",
+            rules.scripts.iter().map(|http| Some(&http.pattern)),
+        ),
+    ]
 }
 
 fn per_request(rules: &Rules, url: &str) -> usize {
@@ -134,14 +180,19 @@ fn corpus_lookups() {
         "https://www.example.com/index.html?x=1",
         "https://api.a.test/x/v2/feed/index?build=1",
     ];
-    for (name, total, always, bytes) in rules.index_report() {
+    let lists = lists(&rules);
+    for (name, total, index) in &lists {
+        let (always, bytes) = (index.always().len(), index.heap_bytes());
         println!(
             "MM-INDEX {name}: {total} rules, {always} tried for every URL, index {} KiB",
             bytes >> 10
         );
     }
     for url in urls {
-        for (name, tried) in rules.candidate_counts(url) {
+        for (name, _, index) in &lists {
+            let mut tried = Vec::new();
+            index.collect_candidates(url, &mut tried);
+            let tried = tried.len();
             println!("MM-CANDIDATES {url} {name}: {tried}");
         }
     }

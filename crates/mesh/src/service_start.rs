@@ -1,20 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use concord_common::mesh::{MeshClaims, TAILSCALE};
-use concord_common::{DialEnv, Outbound, SockOpts, Tasks};
+use concord_common::mesh::MeshClaims;
+use concord_common::{DialEnv, Outbound, Tasks};
 use concord_config::mesh::TailscaleMesh;
 use concord_net::Sockets;
 use concord_platform::{HomeDir, Platform};
-use concord_tailscale::NodeConfig;
+use concord_tailscale::{HttpsAccess, NodeConfig};
 use concord_tls::TrustStore;
 
-use crate::launch::{Attempt, AttemptExit, Launch};
+use crate::launch::{Attempt, AttemptExit};
 use crate::service::NodeStarter;
 use crate::slot::{DirReceipts, ExitReason, GenerationEnv, SlotEvent, StagedGuard, TailnetSlot};
 use crate::slot_view::{AdmitResult, NodeIdentity};
 use crate::tailnet::{self, NodeEnv};
-use crate::tunnel::Start;
+use crate::tunnel::{Bridge, Start};
 
 /// Opaque capability token binding a staged candidate to its owning `Mesh` controller, epoch,
 /// pre-computed identity, pre-canonicalized directory, startup payload, `TailnetSlot`, and RAII
@@ -35,12 +35,11 @@ impl StagedToken {
         &self.state_dir
     }
 
-    /// Binds runtime dial environment and socket options to this prepared staged candidate.
-    pub fn into_spec(self, env: DialEnv, sock_opts: SockOpts, host: NodeHost) -> TailscaleSpec {
+    /// Binds the runtime dial environment to this prepared staged candidate.
+    pub fn into_spec(self, env: DialEnv, host: NodeHost) -> TailscaleSpec {
         TailscaleSpec {
             token: self,
             env,
-            sock_opts,
             host,
         }
     }
@@ -60,14 +59,14 @@ pub(crate) struct StartConfig {
 }
 
 impl StartConfig {
-    fn new(spec: &TailscaleSpec, gen_env: GenerationEnv) -> Self {
+    fn new(spec: &TailscaleSpec, gen_env: GenerationEnv, https: HttpsAccess) -> Self {
         let NodeHost {
             home,
             trust,
             sockets,
         } = spec.host.clone();
         Self {
-            node: tailnet::node_config(spec.mesh_config(), spec.state_dir(), home),
+            node: tailnet::node_config(spec.mesh_config(), spec.state_dir(), home, https),
             env: NodeEnv::new(spec.via_proxy(), gen_env, trust, sockets),
         }
     }
@@ -85,7 +84,6 @@ pub struct Staged {
 pub struct TailscaleSpec {
     pub(crate) token: StagedToken,
     pub(crate) env: DialEnv,
-    pub(crate) sock_opts: SockOpts,
     pub(crate) host: NodeHost,
 }
 
@@ -134,7 +132,7 @@ pub enum Committed {
     Applied,
     /// The node failed before it took over from another, and only a new commit starts it again;
     /// `Mesh::error` reports why.
-    AppliedWithFault(&'static str),
+    AppliedWithFault,
 }
 
 pub(crate) struct StartTask {
@@ -146,6 +144,7 @@ pub(crate) struct StartTask {
     pub(crate) node_tasks: Tasks,
     pub(crate) starter: NodeStarter,
     pub(crate) receipts: DirReceipts,
+    pub(crate) https: HttpsAccess,
 }
 
 pub(crate) async fn run_start(task: StartTask) {
@@ -165,9 +164,8 @@ pub(crate) async fn run_start(task: StartTask) {
             return;
         }
     }
-    let config = StartConfig::new(&task.spec, task.gen_env.clone());
+    let config = StartConfig::new(&task.spec, task.gen_env.clone(), task.https);
     let start = Start {
-        name: Arc::from(TAILSCALE),
         gen_env: task.gen_env,
         slot: task.spec.slot().clone(),
         attempt: task.attempt.clone(),
@@ -176,7 +174,6 @@ pub(crate) async fn run_start(task: StartTask) {
     };
     if let Some(launch) = (task.starter)(start, config, task.node_tasks) {
         let _ = task.spec.slot().apply(SlotEvent::RegisterLaunch {
-            id: task.attempt.id,
             generation: task.attempt.generation,
             launch,
         });
@@ -184,5 +181,5 @@ pub(crate) async fn run_start(task: StartTask) {
 }
 
 pub(crate) fn tailnet_starter() -> NodeStarter {
-    Arc::new(|start, config, tasks| Launch::spawn(start, config, &tasks))
+    Arc::new(|start, config, tasks| Bridge::spawn(start, config, &tasks))
 }

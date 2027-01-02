@@ -1,6 +1,8 @@
 use std::net::IpAddr;
 
+use concord_common::addr::split_inner_host_port;
 use concord_common::domain::lowercase;
+use concord_common::http_text::opens_http1;
 
 use super::dispatcher::DataSniffer;
 use super::error::SniffError;
@@ -68,6 +70,15 @@ fn is_method_prefix(prefix: &[u8]) -> bool {
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     })
+}
+
+/// Whether `data` opens HTTP, `None` while too short to tell; `passed` keeps how far it got.
+pub(crate) fn opens_http(data: &[u8], passed: &mut usize) -> Option<bool> {
+    let preface = data.get(..H2_CLIENT_PREFACE.len()).unwrap_or(data);
+    if H2_CLIENT_PREFACE.starts_with(preface) {
+        return (preface.len() == H2_CLIENT_PREFACE.len()).then_some(true);
+    }
+    opens_http1(data, passed)
 }
 
 fn leading_char(data: &[u8]) -> Option<(char, usize)> {
@@ -285,32 +296,6 @@ pub(super) fn sniff_http2(input: &[u8]) -> Result<String, SniffError> {
     }
 }
 
-/// Go's `net.SplitHostPort`, which also accepts an empty port.
-fn split_host_port(hostport: &str) -> Option<&str> {
-    let i = hostport.rfind(':')?;
-    let (host, j, k);
-    if hostport.starts_with('[') {
-        let end = hostport.find(']')?;
-        if end + 1 != i {
-            return None;
-        }
-        host = hostport.get(1..end)?;
-        j = 1;
-        k = end + 1;
-    } else {
-        host = hostport.get(..i)?;
-        if host.contains(':') {
-            return None;
-        }
-        j = 0;
-        k = 0;
-    }
-    if hostport.get(j..)?.contains('[') || hostport.get(k..)?.contains(']') {
-        return None;
-    }
-    Some(host)
-}
-
 fn is_ip_literal(host: &str) -> bool {
     if host.parse::<IpAddr>().is_ok() {
         return true;
@@ -326,7 +311,7 @@ pub(super) fn parse_host(h: &[u8]) -> Result<String, SniffError> {
     let text = String::from_utf8_lossy(h);
     let mut host: &str = &text;
 
-    if let Some(stripped) = split_host_port(host) {
+    if let Some((stripped, _)) = split_inner_host_port(host) {
         host = stripped;
     }
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {

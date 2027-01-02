@@ -61,9 +61,9 @@ struct State {
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(alive: bool) -> Self {
         State {
-            alive: true,
+            alive,
             history: VecDeque::new(),
         }
     }
@@ -141,9 +141,16 @@ pub struct NodeHealth {
 
 impl Default for NodeHealth {
     fn default() -> Self {
+        NodeHealth::new(true)
+    }
+}
+
+impl NodeHealth {
+    /// `alive` is what stands until the first test.
+    pub(crate) fn new(alive: bool) -> Self {
         NodeHealth {
             inner: Mutex::new(Inner {
-                global: State::new(),
+                global: State::new(alive),
                 asked: VecDeque::new(),
                 extra: HashMap::new(),
             }),
@@ -249,6 +256,15 @@ impl NodeHealth {
 
     /// The global state and each tested URL's, URLs in sorted order.
     pub fn snapshot(&self) -> HealthSnapshot {
+        self.latest(usize::MAX)
+    }
+
+    /// As [`Self::snapshot`], with at most `most` of the latest results in each history.
+    pub(crate) fn latest(&self, most: usize) -> HealthSnapshot {
+        let latest = |history: &VecDeque<DelayRecord>| {
+            let older = history.len().saturating_sub(most);
+            history.range(older..).copied().collect()
+        };
         let inner = self.lock();
         let mut extra: Vec<UrlHealth> = inner
             .extra
@@ -256,13 +272,13 @@ impl NodeHealth {
             .map(|(url, state)| UrlHealth {
                 url: url.to_string(),
                 alive: state.alive,
-                history: state.history.iter().copied().collect(),
+                history: latest(&state.history),
             })
             .collect();
         extra.sort_by(|a, b| a.url.cmp(&b.url));
         HealthSnapshot {
             alive: inner.global.alive,
-            history: inner.global.history.iter().copied().collect(),
+            history: latest(&inner.global.history),
             extra,
         }
     }
@@ -314,7 +330,10 @@ impl NodeHealth {
             inner.global.alive = alive;
             inner.global.put(record);
             inner.admit(history, url);
-            let state = inner.extra.entry(url.clone()).or_insert_with(State::new);
+            let state = inner
+                .extra
+                .entry(url.clone())
+                .or_insert_with(|| State::new(matched));
             state.alive = matched;
             state.put(DelayRecord {
                 delay: if matched { delay } else { 0 },

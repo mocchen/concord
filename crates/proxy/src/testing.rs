@@ -12,10 +12,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::PacketSessionExt as _;
+#[cfg(target_vendor = "apple")]
+use concord_common::SocketFactory;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
-    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, SocketFactory, UdpPayload,
+    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, UdpPayload,
 };
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
@@ -215,6 +217,14 @@ impl concord_platform::Platform for Pressured {
 
     fn fd_pressure(&self) -> bool {
         true
+    }
+
+    fn is_local_ip(&self, _ip: IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
     }
 }
 
@@ -446,6 +456,7 @@ pub(crate) fn test_env_with(nodes: Arc<dyn NodeDialer>) -> DialEnv {
 }
 
 /// The machine's sockets, with a second handle on every UDP one and a network that can go away.
+#[cfg(target_vendor = "apple")]
 pub(crate) struct WatchedSockets {
     inner: Arc<dyn SocketFactory>,
     pub(crate) offline: AtomicBool,
@@ -453,6 +464,7 @@ pub(crate) struct WatchedSockets {
     pub(crate) udp: Mutex<Vec<std::net::UdpSocket>>,
 }
 
+#[cfg(target_vendor = "apple")]
 impl WatchedSockets {
     pub(crate) fn env() -> (Arc<Self>, DialEnv) {
         let env = test_env();
@@ -467,6 +479,7 @@ impl WatchedSockets {
     }
 }
 
+#[cfg(target_vendor = "apple")]
 #[async_trait]
 impl SocketFactory for WatchedSockets {
     async fn connect_tcp(

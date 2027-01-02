@@ -13,30 +13,24 @@ there. Toolchain: Rust as pinned in `rust-toolchain.toml`, edition 2024.
   deleted; a setting that maps onto an existing mechanism is mapped, not rebuilt.
 - **Modern.** Old protocols, ciphers and fingerprints are not replicated for their own sake. What is not supported is
   reported as a clear config warning.
-- Fix a functional defect directly. A change with a trade-off or a visible side effect goes to the user as a judgment
-  with the evidence, and the user decides.
+- Fix a functional defect directly. Ask before a change with a trade-off or a visible side effect, with the evidence for
+  both sides.
 
 ## Scope
 
 Config keys, outbound types, transports and plugins are tiered T0, T1 and T2 by the design. T0 and T1 are implemented;
-T2 is not, and is dropped at parse time with a warning. The T2 outbound types, networks, TLS keys and ss plugins are
-the `T2_*` lists in `crates/config/src/proxy/parse.rs`. Not everything mihomo has is in scope. When a request and the
-tiering disagree, report the conflict instead of choosing.
+T2 is not: a node that asks for it is unavailable, and anything else is ignored and reported. The T2 outbound types,
+networks and ss plugins are the `T2_*` lists in `crates/config/src/proxy/parse.rs`. Not everything mihomo has is in
+scope. When a request and the tiering disagree, report the conflict instead of choosing.
 
-Unsupported input is handled in three ways, and a key whose loss would change where traffic goes is never ignored
-silently:
-
-| Handling | When |
-|---|---|
-| Reject the profile (`rejected` with `fellBack`), then run the built-in empty config, which routes direct. A core running on its own keeps the config in force instead and answers `rejected` without `fellBack`, as mihomo does. Either way the working `config.yaml` stays as it was | The profile is wrong: unknown or malformed rules, illegal fields, a reference to something that never existed |
-| Quarantine the node and warn | The node is valid but unsupported. A group left empty by quarantine, or whose selected node was quarantined, refuses connections rather than falling back |
-| Ignore and warn | The key does not change routing, or the app overrides it |
+What happens to a profile Concord cannot take as written is in `docs/compatibility.md` (How Unsupported Input Is
+Handled).
 
 A profile's `listeners`, `tunnels`, `ss-config`, `vmess-config` and `tuic-server` open with the global ports on
 `engine.start` and close on `engine.stop`; `external-controller-tls`, `-unix`, `-pipe` and the like are never opened. The exception is `external-controller`: `concord-controller` serves the Clash API at the
-profile's address when the core runs on its own, and at the address a host gives in `config.patch` when it is
-embedded; with neither, nothing opens.
-`GEOIP` reads only the mmdb; `GeoIP.dat` and `geodata-mode` are ignored with a warning. Do not add the dat path back.
+profile's address when the core runs on its own, and at the address a host gives in `config.apply` or
+`config.patch` when it is embedded; with neither, nothing opens.
+`GEOIP` reads only the mmdb; `GeoIP.dat` and `geodata-mode` have no effect. Do not add the dat path back.
 `docs/compatibility.md` lists what is left out, what is partial and the deliberate differences from mihomo; keep it
 current when scope changes.
 

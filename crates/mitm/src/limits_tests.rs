@@ -83,21 +83,6 @@ fn rejects_a_script_pool_below_one_byte_a_slot_and_sizes_past_64_bits() {
     ));
 }
 
-#[test]
-fn pressure_tracks_effective_level_and_reports_body_shed_crossing() {
-    let pressure = Pressure::default();
-    assert_eq!(pressure.level(), PRESSURE_NONE);
-    assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
-    assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);
-    assert!(pressure.set(PRESSURE_NO_BODIES));
-    assert!(!pressure.set(PRESSURE_RELAY));
-    assert_eq!(pressure.level(), PRESSURE_RELAY);
-    assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
-    assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);
-    assert!(!pressure.set(PRESSURE_NONE));
-    assert_eq!(pressure.level(), PRESSURE_NONE);
-}
-
 #[tokio::test]
 async fn script_pool_enforces_bytes_concurrency_shrink_reconfigure_and_cancellation() {
     // Indivisible pool / C (5 / 3 -> slot = 1) still enforces C = 3 concurrency cap.
@@ -218,18 +203,24 @@ pub(crate) fn ceilings() -> HostCeilings {
     HostCeilings {
         limits: Limits {
             max_body_size: 1 << 20,
-            body_buffer: 2 << 20,
+            unsized_body: i64::MAX,
+            body_buffer: i64::MAX,
             certificate_cache: 128,
             max_sessions: 48,
             script_concurrency: 1,
             script_memory: 12 << 20,
             capture_entries: 500,
             capture_bytes: 2 << 20,
-            script_body: 1 << 20,
         },
         store: 1 << 20,
         module: concord_config::mitm::module::ModuleLimit::default(),
-        upstream_windows: H2WindowLimit::new(512 << 10, 1 << 20).unwrap(),
+        http: HttpCeilings {
+            http1_buffer: 64 << 10,
+            upstream_windows: H2WindowLimit::new(512 << 10, 1 << 20).unwrap(),
+            client_windows: H2WindowLimit::new(128 << 10, 512 << 10).unwrap(),
+            client_streams: 32,
+            client_send_buffer: 128 << 10,
+        },
     }
 }
 
@@ -286,12 +277,18 @@ async fn a_script_and_a_jq_rewrite_share_one_slot() {
 }
 
 #[test]
-fn a_script_body_fits_a_buffer_the_section_made_smaller() {
-    let raw = RawLimits {
-        max_body_size: 256 << 10,
-        body_buffer: 512 << 10,
-        ..RawLimits::default()
+fn a_body_of_any_size_keeps_to_what_the_section_sets() {
+    let unsized_body = |max_body_size, body_buffer, host: Option<&HostCeilings>| {
+        let raw = RawLimits {
+            max_body_size,
+            body_buffer,
+            ..RawLimits::default()
+        };
+        resolve_limits(raw, host).unwrap().0.unsized_body
     };
-    let (limits, _) = resolve_limits(raw, Some(&ceilings())).unwrap();
-    assert_eq!(limits.script_body, 512 << 10);
+    let host = ceilings();
+    assert_eq!(unsized_body(0, 0, Some(&host)), i64::MAX);
+    assert_eq!(unsized_body(0, 4 << 20, Some(&host)), 4 << 20);
+    assert_eq!(unsized_body(256 << 10, 0, Some(&host)), 256 << 10);
+    assert_eq!(unsized_body(0, 0, None), Limits::defaults().max_body_size);
 }

@@ -5,7 +5,7 @@ use concord_common::{Address, Excerpt, Network, Underlay};
 
 use crate::group::Group;
 use crate::health::HealthSnapshot;
-use crate::node::{Item, Leaf, Node};
+use crate::node::{Leaf, Node};
 use crate::outbounds::{Outbounds, dummy_flow};
 
 pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
@@ -13,12 +13,13 @@ pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
 fn node_view(leaf: &Leaf) -> NodeView {
     NodeView {
         name: leaf.name().clone(),
-        kind: leaf.info().kind.wire_name(),
+        kind: leaf.wire_name(),
         provider: leaf.provider().cloned(),
         dialer_proxy: match leaf.outbound().underlay() {
             Underlay::Dialer(via) => Some(via.into()),
             Underlay::Own | Underlay::Device | Underlay::Policy(_) => None,
         },
+        unavailable: leaf.outbound().unavailable().map(|why| why.reason.clone()),
     }
 }
 
@@ -46,7 +47,7 @@ impl Outbounds {
     fn own_leaves(&self) -> impl Iterator<Item = &Arc<Leaf>> {
         let names = self.node_order().iter();
         names.filter_map(|name| match self.table().get(name) {
-            Some(Item::Live(Node::Leaf(leaf))) => Some(leaf),
+            Some(Node::Leaf(leaf)) => Some(leaf),
             _ => None,
         })
     }
@@ -54,11 +55,11 @@ impl Outbounds {
     /// The profile's own nodes and groups.
     pub fn profile_members(&self) -> Vec<(ProxyView, NodeStateView)> {
         let leaves = self.own_leaves().map(|leaf| {
-            let state = self.state_of(&Node::Leaf(leaf.clone()));
+            let state = self.state_of(&Node::Leaf(leaf.clone()), usize::MAX);
             (ProxyView::Node(node_view(leaf)), state)
         });
         let groups = self.groups().iter().map(|group| {
-            let state = self.state_of(&Node::Group(group.clone()));
+            let state = self.state_of(&Node::Group(group.clone()), usize::MAX);
             (
                 ProxyView::Group(self.group_view(group, &Excerpt::default())),
                 state,
@@ -81,15 +82,10 @@ impl Outbounds {
     fn visit_routable(&self, mut visit: impl FnMut(Node)) {
         self.own_leaves()
             .for_each(|leaf| visit(Node::Leaf(leaf.clone())));
-        // One the core does not run is not listed, so it hides no provider's node either.
-        let own = self.table().iter();
-        let own = own.filter(|(_, item)| matches!(item, Item::Live(_)));
-        let mut taken: HashSet<_> = own.map(|(name, _)| name.clone()).collect();
+        let mut taken: HashSet<_> = self.table().keys().cloned().collect();
         for provider in self.providers() {
-            for item in provider.nodes().winners() {
-                if taken.insert(item.name().clone())
-                    && let Item::Live(node) = item
-                {
+            for node in provider.nodes().winners() {
+                if taken.insert(node.name().clone()) {
                     visit(node.clone());
                 }
             }
@@ -141,24 +137,25 @@ pub struct NodeStateView {
 }
 
 impl Outbounds {
-    /// Every routable name when `names` is `None`; unknown names are left out.
-    pub fn node_states(&self, names: Option<&[String]>) -> Vec<NodeStateView> {
+    /// Every routable name when `names` is `None`; unknown names are left out. `most` keeps
+    /// that many of the latest results in each history.
+    pub fn node_states(&self, names: Option<&[String]>, most: usize) -> Vec<NodeStateView> {
         if let Some(names) = names {
             return names
                 .iter()
                 .filter_map(|name| self.node(name))
-                .map(|node| self.state_of(&node))
+                .map(|node| self.state_of(&node, most))
                 .collect();
         }
         let mut states = Vec::new();
-        self.visit_routable(|node| states.push(self.state_of(&node)));
+        self.visit_routable(|node| states.push(self.state_of(&node, most)));
         states
     }
 
-    fn state_of(&self, node: &Node) -> NodeStateView {
+    fn state_of(&self, node: &Node, most: usize) -> NodeStateView {
         NodeStateView {
             udp: self.udp_of(node),
-            health: node.health().snapshot(),
+            health: node.health().latest(most),
             name: node.name().clone(),
         }
     }
@@ -169,7 +166,7 @@ impl Outbounds {
 
     pub fn provider_member(&self, provider: &str, name: &str) -> Option<(NodeView, NodeStateView)> {
         let leaf = self.provider_leaf(provider, name)?;
-        let state = self.state_of(&Node::Leaf(leaf.clone()));
+        let state = self.state_of(&Node::Leaf(leaf.clone()), usize::MAX);
         Some((node_view(&leaf), state))
     }
 
@@ -180,11 +177,11 @@ impl Outbounds {
         };
         let nodes = provider.nodes();
         nodes
-            .items()
+            .nodes()
             .iter()
-            .filter_map(|item| match item {
-                Item::Live(node @ Node::Leaf(leaf)) => Some((node_view(leaf), self.state_of(node))),
-                _ => None,
+            .filter_map(|node| match node {
+                Node::Leaf(leaf) => Some((node_view(leaf), self.state_of(node, usize::MAX))),
+                Node::Group(_) => None,
             })
             .collect()
     }

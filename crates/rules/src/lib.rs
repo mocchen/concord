@@ -7,7 +7,6 @@ pub mod error;
 mod eval;
 pub mod geo;
 mod index;
-mod kind;
 pub mod mrs;
 mod need;
 mod observed;
@@ -21,16 +20,14 @@ mod stats;
 mod table;
 mod text;
 
-pub use kind::RuleKind;
 pub use need::{Need, Undecided};
 pub use observed::Observed;
 pub use program::{
-    CompileEnv, CompileError, Cond, Demands, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef,
-    Step,
+    CompileEnv, CompileError, Cond, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef, Step,
 };
 pub use ruleset::{
-    Behavior, CompileSetError, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetError,
-    RuleSetHandle, RuleSetStore, SetInfo, dump_mrs, inspect_rule_set,
+    Behavior, CompileSetError, FileBytes, FileForm, Format, GeoFault, ParsedRuleSet, RuleSet,
+    RuleSetError, RuleSetHandle, RuleSetStore, SetInfo, dump_mrs, inspect_rule_set,
 };
 pub use run::Run;
 pub use stats::RuleActivity;
@@ -41,5 +38,7 @@ mod bench;
 mod differential;
 #[cfg(test)]
 mod program_tests;
+#[cfg(test)]
+mod protocol_tests;
 #[cfg(test)]
 mod testkit;

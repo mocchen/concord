@@ -1,8 +1,10 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use concord_common::H2WindowLimit;
+use concord_common::pressure::MemoryPressure;
+use tokio::sync::{Notify, watch};
 
 use crate::body_pool::{BodyPermit, BodyPool};
 
@@ -44,6 +46,8 @@ pub enum LimitError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_body_size: i64,
+    /// On a body for a line of a format that sets no size limit.
+    pub unsized_body: i64,
     pub body_buffer: i64,
     pub certificate_cache: usize,
     pub max_sessions: usize,
@@ -51,7 +55,6 @@ pub struct Limits {
     pub script_memory: u64,
     pub capture_entries: usize,
     pub capture_bytes: i64,
-    pub script_body: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +65,19 @@ pub struct HostCeilings {
     pub store: usize,
     /// On each module's text, and on what reading it adds.
     pub module: concord_config::mitm::module::ModuleLimit,
-    /// On the HTTP/2 connections a session opens to its servers.
+    pub http: HttpCeilings,
+}
+
+/// What one decrypted connection may keep of the messages passing through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpCeilings {
+    /// An HTTP/1.1 connection's read and its write buffer, and so the head of a message.
+    pub http1_buffer: usize,
     pub upstream_windows: H2WindowLimit,
+    pub client_windows: H2WindowLimit,
+    pub client_streams: u32,
+    /// What waits on one HTTP/2 stream for the client to take it.
+    pub client_send_buffer: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +152,7 @@ impl Limits {
         let c = DEFAULT_SCRIPT_CONCURRENCY;
         Limits {
             max_body_size: DEFAULT_MAX_BODY_SIZE,
+            unsized_body: DEFAULT_MAX_BODY_SIZE,
             body_buffer: BODY_PERMITS_PER_SCRIPT * c * DEFAULT_MAX_BODY_SIZE,
             certificate_cache: DEFAULT_CERTIFICATE_CACHE as usize,
             max_sessions: 0,
@@ -145,7 +160,6 @@ impl Limits {
             script_memory: (SCRIPT_HEAP_PER_BODY * c * DEFAULT_MAX_BODY_SIZE) as u64,
             capture_entries: DEFAULT_CAPTURE_ENTRIES as usize,
             capture_bytes: DEFAULT_CAPTURE_BYTES,
-            script_body: BODY_PERMITS_PER_SCRIPT * c * DEFAULT_MAX_BODY_SIZE,
         }
     }
 }
@@ -169,7 +183,10 @@ pub fn resolve_limits(
     };
     let (raw, lowered) = host.hold(raw);
     let mut limits = resolve_written(raw)?;
-    limits.script_body = limits.script_body.min(host.limits.script_body);
+    // A section that sets a smaller size than the host's means it for every format.
+    if limits.max_body_size == host.limits.max_body_size {
+        limits.unsized_body = limits.body_buffer.min(host.limits.unsized_body);
+    }
     Ok((limits, lowered))
 }
 
@@ -217,6 +234,7 @@ fn resolve_written(raw: RawLimits) -> Result<Limits, LimitError> {
 
     Ok(Limits {
         max_body_size,
+        unsized_body: max_body_size,
         body_buffer,
         certificate_cache,
         max_sessions,
@@ -224,35 +242,37 @@ fn resolve_written(raw: RawLimits) -> Result<Limits, LimitError> {
         script_memory,
         capture_entries,
         capture_bytes,
-        script_body: body_buffer,
     })
 }
 
-pub const PRESSURE_NONE: u8 = 0;
-pub const PRESSURE_NO_SCRIPTS: u8 = 1;
-pub const PRESSURE_NO_BODIES: u8 = 2;
-pub const PRESSURE_RELAY: u8 = 3;
-
-/// Effective MITM memory pressure level (`0..=3`), computed and pushed by the engine arbiter.
+/// The memory pressure the host's engine publishes, and its word to let go of what can be
+/// built or read again.
 #[derive(Default)]
-pub struct Pressure {
-    level: AtomicU8,
+pub(crate) struct Pressure {
+    level: watch::Sender<MemoryPressure>,
+    release: Notify,
 }
 
 impl Pressure {
-    pub fn set(&self, level: u8) -> bool {
-        let after = level.min(PRESSURE_RELAY);
-        let before = self.level.swap(after, Ordering::Relaxed);
-        if after > before {
-            tracing::warn!("[MITM] memory is short, pressure level {after}");
-        } else if after == PRESSURE_NONE && before != PRESSURE_NONE {
+    pub(crate) fn set(&self, level: MemoryPressure) {
+        let before = self.level.send_replace(level);
+        if level > before {
+            tracing::warn!("[MITM] memory is short: {level:?}");
+        } else if level == MemoryPressure::None && before != level {
             tracing::info!("[MITM] memory pressure eased");
         }
-        after >= PRESSURE_NO_BODIES && before < PRESSURE_NO_BODIES
     }
 
-    pub fn level(&self) -> u8 {
-        self.level.load(Ordering::Relaxed)
+    pub(crate) fn watch(&self) -> watch::Receiver<MemoryPressure> {
+        self.level.subscribe()
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_waiters();
+    }
+
+    pub(crate) async fn released(&self) {
+        self.release.notified().await;
     }
 }
 

@@ -122,11 +122,13 @@ struct Inner {
     own_fields: Map<String, Value>,
     map_missing: bool,
     silent: bool,
+    links_for_keys: bool,
     map_held: bool,
     /// By node key, in place of the `Peers` field.
     peers_for: BTreeMap<String, Value>,
     lock_answers: BTreeMap<String, Value>,
     lock_requests: Vec<(String, Value)>,
+    dns_records: Vec<Value>,
     /// What nodes sent to the URLs of ping requests: method, path and body.
     pongs: Vec<(String, String, String)>,
     /// Login links and whether each has been visited.
@@ -152,10 +154,12 @@ impl Inner {
             own_fields: Map::new(),
             map_missing: false,
             silent: false,
+            links_for_keys: false,
             map_held: false,
             peers_for: BTreeMap::new(),
             lock_answers: BTreeMap::new(),
             lock_requests: Vec::new(),
+            dns_records: Vec::new(),
             pongs: Vec::new(),
             links: BTreeMap::new(),
             devices: Vec::new(),
@@ -189,10 +193,11 @@ impl Inner {
         if known.is_some_and(|device| device.expired) {
             return json!({ "NodeKeyExpired": true });
         }
-        let proven =
-            known.is_some() || !ask.followup.is_empty() || self.auth_keys.contains(&ask.auth_key);
+        let proven = known.is_some()
+            || !ask.followup.is_empty()
+            || !self.links_for_keys && self.auth_keys.contains(&ask.auth_key);
         if !proven {
-            if !ask.auth_key.is_empty() {
+            if !ask.auth_key.is_empty() && !self.links_for_keys {
                 return json!({ "Error": "invalid key" });
             }
             let link = format!("{url}/register/{}", self.links.len() + 1);
@@ -414,6 +419,11 @@ impl State {
         answer
     }
 
+    fn set_dns(&self, body: Value) -> Response<Reply> {
+        self.inner.send_modify(|inner| inner.dns_records.push(body));
+        json_reply(&json!({}))
+    }
+
     fn tailnet_lock(&self, what: &str, body: Value) -> Response<Reply> {
         let mut answer = None;
         self.inner.send_modify(|inner| {
@@ -588,6 +598,11 @@ impl FakeControl {
         self.modify(|inner| inner.key_told = Some(other.state.key.public.to_string()));
     }
 
+    /// Answers an auth key with a login link from now on.
+    pub fn answer_keys_with_links(&self) {
+        self.modify(|inner| inner.links_for_keys = true);
+    }
+
     pub fn refuse_registration(&self, why: Option<&str>) {
         self.modify(|inner| inner.refusal = why.map(str::to_owned));
     }
@@ -662,6 +677,11 @@ impl FakeControl {
     /// The Tailnet Lock requests so far, each under the end of its path.
     pub fn lock_requests(&self) -> Vec<(String, Value)> {
         self.state.inner.borrow().lock_requests.clone()
+    }
+
+    /// The records nodes asked to have published.
+    pub fn dns_records(&self) -> Vec<Value> {
+        self.state.inner.borrow().dns_records.clone()
     }
 
     pub fn pongs(&self) -> Vec<(String, String, String)> {

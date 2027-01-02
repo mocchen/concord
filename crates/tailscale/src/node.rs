@@ -7,12 +7,12 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::MeshPing;
+use concord_common::mesh::{MeshLoginBy, MeshPing};
 use concord_common::{BoxStream, Tasks};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::control::{self, Control};
+use crate::control::{self, Certificate, Control};
 use crate::data::{self, Data, Inbound};
 use crate::dns::{Connections, resolve};
 use crate::peerapi::{PeerApi, Visitor, is_filtered};
@@ -32,6 +32,7 @@ pub struct Node {
     control: mpsc::Sender<ControlCommand>,
     data: mpsc::Sender<WireCommand>,
     view: watch::Receiver<NodeView>,
+    certificate: watch::Receiver<Certificate>,
     link: watch::Sender<u64>,
     install: watch::Receiver<Install>,
     env: Arc<dyn Env>,
@@ -60,6 +61,7 @@ impl Node {
         let (control_tx, control_rx) = mpsc::channel(COMMANDS);
         let (data_tx, data_rx) = mpsc::channel(COMMANDS);
         let (view_tx, view) = watch::channel(NodeView::default());
+        let (certificate_tx, certificate) = watch::channel(Certificate::default());
         let (link, link_rx) = watch::channel(0);
         let (install_tx, install_rx) = watch::channel(Install::default());
         let (installed_tx, installed_rx) = watch::channel(Installed::default());
@@ -78,6 +80,7 @@ impl Node {
             link: link_rx.clone(),
             polling: polling_tx,
             doh: doh.clone(),
+            certificate: certificate_tx,
             tasks: tasks.clone(),
         };
         let data = Data {
@@ -102,6 +105,7 @@ impl Node {
             control: control_tx,
             data: data_tx,
             view,
+            certificate,
             link,
             install: install_rx,
             env,
@@ -121,14 +125,23 @@ impl Node {
         self.view.clone()
     }
 
+    pub fn certificate(&self) -> watch::Receiver<Certificate> {
+        self.certificate.clone()
+    }
+
     pub fn link_changed(&self) {
         self.link
             .send_modify(|changes| *changes = changes.wrapping_add(1));
         self.doh.reset();
     }
 
-    pub fn login(&self) -> impl Future<Output = Result<(), NodeError>> + Send + use<> {
-        ask(self.control.clone(), ControlCommand::Login)
+    pub fn login(
+        &self,
+        by: MeshLoginBy,
+    ) -> impl Future<Output = Result<(), NodeError>> + Send + use<> {
+        ask(self.control.clone(), move |reply| {
+            ControlCommand::Login(by, reply)
+        })
     }
 
     pub fn logout(&self) -> impl Future<Output = Result<(), NodeError>> + Send + use<> {

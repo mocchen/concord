@@ -41,9 +41,9 @@ impl From<Failure> for SelectFailure {
 }
 
 impl Engine {
-    pub fn node_states(&self, names: Option<&[String]>) -> Vec<NodeStateView> {
+    pub fn node_states(&self, names: Option<&[String]>, most: usize) -> Vec<NodeStateView> {
         self.outbounds()
-            .map(|outbounds| outbounds.node_states(names))
+            .map(|outbounds| outbounds.node_states(names, most))
             .unwrap_or_default()
     }
 
@@ -104,7 +104,7 @@ impl Engine {
                 .await?
                 .map(|mapping| mapping.map(Value::Object));
         }
-        let path = home.join("config.yaml");
+        let path = home.join(ops::PROFILE_FILE);
         ops::on_parse_stack(move || ops::configured_proxy(&home, &path, &name))
             .await?
             .map(|mapping| mapping.map(Value::Object))

@@ -1,4 +1,5 @@
 use super::*;
+use crate::oom::arbiter::Release;
 
 #[tokio::test(start_paused = true)]
 async fn arbiter_separates_host_hold_and_watchdog_continuous_state() {
@@ -6,7 +7,7 @@ async fn arbiter_separates_host_hold_and_watchdog_continuous_state() {
     let fx = EngineFixture::new_async().await;
     let source = ControllableSource::new(false, sample(91 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source);
-    watchdog.apply(Some(limit(100 * MIB)));
+    watchdog.apply(limit(100 * MIB), true);
     wait_for_pressure(MemoryPressure::Warning).await;
 
     fx.engine.set_pressure(3);
@@ -42,46 +43,43 @@ async fn host_pressure_hold_expires_sixty_seconds_after_the_last_signal_it_accep
         concord_common::pressure::memory_pressure()
     };
 
-    fx.engine.set_pressure(2);
+    fx.engine.set_pressure(1);
     assert_eq!(advance(50).await, MemoryPressure::Warning);
-    fx.engine.set_pressure(2);
+    fx.engine.set_pressure(1);
     assert_eq!(advance(59).await, MemoryPressure::Warning);
     advance(1).await;
     wait_for_pressure(MemoryPressure::None).await;
 
     fx.engine.set_pressure(3);
     assert_eq!(advance(30).await, MemoryPressure::Critical);
-    fx.engine.set_pressure(2);
+    fx.engine.set_pressure(1);
     assert_eq!(advance(29).await, MemoryPressure::Critical);
     advance(1).await;
     wait_for_pressure(MemoryPressure::None).await;
     fx.engine.shutdown().await;
 }
 
-#[tokio::test]
-async fn mitm_goes_on_under_a_memory_budget_until_the_watchdog_triggers() {
+#[tokio::test(start_paused = true)]
+async fn a_level_that_rises_gives_memory_back_at_most_once_a_minute() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let mut limited = crate::HostProfile::native();
-    limited.resources.memory = Some(crate::MemoryBudget {
-        limit: (1u64 << 40).try_into().unwrap(),
-        safety_margin: 1.try_into().unwrap(),
-    });
-    for (host, armed, signalled) in [(crate::HostProfile::native(), 2, 3), (limited, 0, 0)] {
-        let fx = EngineFixture::on(host).await;
-        let arbiter = fx.engine.memory.pressure().clone();
-        let stop = CancellationToken::new();
-        let watchdog = |level| {
-            arbiter.with_watchdog_action(&stop, |levels| {
-                arbiter.write_watchdog_locked(levels, level);
-            });
-            fx.engine.mitm().pressure()
-        };
-        assert_eq!(watchdog(MemoryPressure::Warning), armed);
-        fx.engine.set_pressure(3);
-        assert_eq!(fx.engine.mitm().pressure(), signalled);
-        assert_eq!(watchdog(MemoryPressure::Critical), 3);
-        assert_eq!(watchdog(MemoryPressure::None), signalled);
-        arbiter.retire_watchdog(&stop);
-        fx.engine.shutdown().await;
-    }
+    let fx = EngineFixture::new_async().await;
+    let arbiter = fx.engine.memory.pressure();
+    let pool = concord_tun::testing::registered_chunk_pool();
+    let cached_after = |level| {
+        let action =
+            |levels: &mut _| arbiter.write_watchdog_locked(levels, level, Release::Nothing);
+        arbiter
+            .with_watchdog_action(&CancellationToken::new(), action)
+            .unwrap();
+        pool.cached()
+    };
+    pool.seed_cached_chunk();
+    assert_eq!(cached_after(MemoryPressure::Warning), 0);
+    cached_after(MemoryPressure::None);
+    pool.seed_cached_chunk();
+    assert_eq!(cached_after(MemoryPressure::Warning), 1);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(cached_after(MemoryPressure::Warning), 1, "it did not rise");
+    assert_eq!(cached_after(MemoryPressure::Critical), 0);
+    fx.engine.shutdown().await;
 }

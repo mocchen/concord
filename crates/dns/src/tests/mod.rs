@@ -2,6 +2,8 @@ mod alloc;
 mod deadline;
 mod hardening;
 mod mesh;
+mod query_log;
+mod quic_close;
 pub(super) mod scripts;
 mod shared_dial;
 pub(super) mod support;
@@ -369,6 +371,23 @@ async fn a_doh_upstream_answers() {
 }
 
 #[tokio::test]
+async fn a_query_names_its_code_and_types() {
+    let handler: Handler = Arc::new(|req| {
+        let mut resp = crate::msg::error_reply(req, ResponseCode::YXDomain);
+        let name = &req.queries.first()?.name;
+        let owner = Ipv4Addr::new(10, 0, 0, 5);
+        resp.answers.push(crate::msg::a_record(name, 60, owner));
+        Some(resp)
+    });
+    let server = serve_udp(handler, Duration::ZERO).await;
+    let (resolver, _) = build(&config(&[server.udp_url()]));
+    let found = resolver.query("named.test", "A").await.unwrap();
+    assert_eq!((found.rcode, found.rcode_name.as_str()), (6, "YXDOMAIN"));
+    let types = found.answers.iter().map(|it| (it.rtype, &*it.type_name));
+    assert_eq!(types.collect::<Vec<_>>(), [(1, "A")]);
+}
+
+#[tokio::test]
 async fn a_silent_upstream_times_out() {
     let server = serve_udp(silent(), Duration::ZERO).await;
     let (resolver, sink) = build(&config(&[server.udp_url()]));
@@ -376,7 +395,9 @@ async fn a_silent_upstream_times_out() {
     let err = lookup_v4(&resolver, "silent.test").await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     assert!(start.elapsed() >= Duration::from_secs(4));
-    assert!(sink.records().iter().all(|r| !r.error.is_empty()));
+    let records = sink.records();
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r.timed_out && !r.error.is_empty()));
 }
 
 #[tokio::test]
@@ -404,7 +425,7 @@ async fn running_out_of_descriptors_survives_the_batch_and_the_flight() {
 struct Rejecting;
 
 impl crate::UpstreamTunnel for Rejecting {
-    fn begin(self: Arc<Self>) -> Arc<dyn crate::UpstreamDialer> {
+    fn begin(self: Arc<Self>, _: concord_common::FlowProtocol) -> Arc<dyn crate::UpstreamDialer> {
         self
     }
 }
@@ -963,7 +984,7 @@ fn a_disabled_dns_hands_out_no_fake_ips() {
     let mut cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
     cfg.enable = false;
     let (resolver, _) = build(&cfg);
-    assert!(!resolver.fake_ip_enabled());
+    assert!(!resolver.enhancer.fake_ip_enabled());
     assert!(!resolver.mapping_enabled());
     assert!(!resolver.is_fake_ip(ip("198.18.0.5")));
 }

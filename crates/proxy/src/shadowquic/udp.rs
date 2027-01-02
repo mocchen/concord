@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +10,7 @@ use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Stream, Tasks};
 use concord_quic::{DatagramHub, QuicStream};
+use indexmap::IndexMap;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
@@ -18,6 +19,7 @@ use crate::quic::{InboxSlot, datagram_error, poll_enqueue};
 use crate::util::lock;
 
 const MAX_PENDING_PER_ID: usize = 32;
+const MAX_PENDING: usize = 128;
 const INBOX: usize = 128;
 const WRITER_QUEUE: usize = 64;
 
@@ -26,14 +28,11 @@ type Inbox = mpsc::Sender<Packet>;
 type WeakInbox = mpsc::WeakSender<Packet>;
 
 #[derive(Default)]
-struct Slot {
-    target: Option<(Inbox, Address)>,
-    pending: Vec<Vec<u8>>,
-}
-
-#[derive(Default)]
 struct RecvSlots {
-    by_id: HashMap<u16, Slot>,
+    introduced: HashMap<u16, (Inbox, Address)>,
+    /// Packets of ids not introduced, the id that has waited longest first.
+    pending: IndexMap<u16, VecDeque<Vec<u8>>>,
+    held: usize,
     closed: bool,
 }
 
@@ -82,9 +81,10 @@ impl Shared {
             if recv.closed {
                 return;
             }
-            let slot = recv.by_id.entry(id).or_default();
-            slot.target = Some((inbox.clone(), addr.clone()));
-            std::mem::take(&mut slot.pending)
+            recv.introduced.insert(id, (inbox.clone(), addr.clone()));
+            let pending = recv.pending.shift_remove(&id).unwrap_or_default();
+            recv.held -= pending.len();
+            pending
         };
         self.introduced.notify_waiters();
         for packet in pending {
@@ -96,31 +96,40 @@ impl Shared {
         let mut recv = lock(&self.recv);
         for id in ids {
             let ours = recv
-                .by_id
+                .introduced
                 .get(id)
-                .and_then(|slot| slot.target.as_ref())
                 .is_some_and(|(held, _)| held.same_channel(inbox));
             if ours {
-                recv.by_id.remove(id);
+                recv.introduced.remove(id);
             }
         }
     }
 
     fn deliver(&self, id: u16, payload: &[u8]) {
         let mut recv = lock(&self.recv);
-        let RecvSlots { by_id, closed } = &mut *recv;
-        let slot = match by_id.entry(id) {
-            Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) if !*closed => slot.insert(Slot::default()),
-            Entry::Vacant(_) => return,
-        };
-        match &slot.target {
-            Some((inbox, addr)) => {
-                let _ = inbox.try_send((addr.clone(), payload.to_vec()));
-            }
-            None if slot.pending.len() < MAX_PENDING_PER_ID => slot.pending.push(payload.to_vec()),
-            None => {}
+        if let Some((inbox, addr)) = recv.introduced.get(&id) {
+            let _ = inbox.try_send((addr.clone(), payload.to_vec()));
+            return;
         }
+        let of_id = recv.pending.get(&id).map_or(0, VecDeque::len);
+        if recv.closed || of_id == MAX_PENDING_PER_ID {
+            return;
+        }
+        // A packet that comes after its association ended waits for good, so the oldest gives way.
+        if recv.held == MAX_PENDING
+            && let Some(mut oldest) = recv.pending.first_entry()
+        {
+            oldest.get_mut().pop_front();
+            if oldest.get().is_empty() {
+                oldest.shift_remove();
+            }
+            recv.held -= 1;
+        }
+        recv.pending
+            .entry(id)
+            .or_default()
+            .push_back(payload.to_vec());
+        recv.held += 1;
     }
 
     /// The packets of a unidirectional stream belong to an id the server may
@@ -135,9 +144,7 @@ impl Shared {
                 if recv.closed {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                if let Some((inbox, addr)) =
-                    recv.by_id.get(&id).and_then(|slot| slot.target.as_ref())
-                {
+                if let Some((inbox, addr)) = recv.introduced.get(&id) {
                     return Ok((inbox.downgrade(), addr.clone()));
                 }
             }
@@ -156,7 +163,9 @@ impl DatagramHub for Shared {
     fn close_all(&self) {
         let mut recv = lock(&self.recv);
         recv.closed = true;
-        recv.by_id.clear();
+        recv.introduced.clear();
+        recv.pending.clear();
+        recv.held = 0;
         drop(recv);
         self.introduced.notify_waiters();
     }
@@ -399,6 +408,47 @@ mod tests {
     use tokio::sync::oneshot::error::TryRecvError;
 
     use super::*;
+
+    fn held(shared: &Shared) -> usize {
+        let recv = lock(&shared.recv);
+        let pending = recv.pending.values().map(VecDeque::len).sum();
+        assert_eq!(recv.held, pending);
+        pending
+    }
+
+    #[test]
+    fn packets_of_ids_never_introduced_are_bounded_and_make_room() {
+        let shared = Shared::default();
+        let addr = Address::Socket(([192, 0, 2, 1], 53).into());
+        let (inbox, mut packets) = mpsc::channel(INBOX);
+        shared.introduce(1, &inbox, &addr);
+        for id in 2..=u16::MAX {
+            shared.deliver(id, b"late");
+        }
+        assert_eq!(held(&shared), MAX_PENDING);
+
+        shared.deliver(1, b"known");
+        assert_eq!(packets.try_recv().unwrap().1, b"known");
+
+        shared.deliver(0, b"first");
+        shared.deliver(0, b"second");
+        assert_eq!(held(&shared), MAX_PENDING);
+        shared.introduce(0, &inbox, &addr);
+        assert_eq!(packets.try_recv().unwrap().1, b"first");
+        assert_eq!(packets.try_recv().unwrap().1, b"second");
+        assert_eq!(held(&shared), MAX_PENDING - 2);
+
+        shared.forget(&HashSet::from([0, 1]), &inbox);
+        for _ in 0..MAX_PENDING {
+            shared.deliver(1, b"late");
+        }
+        let kept = lock(&shared.recv).pending[&1].len();
+        assert_eq!((kept, held(&shared)), (MAX_PENDING_PER_ID, MAX_PENDING));
+
+        shared.close_all();
+        shared.deliver(3, b"late");
+        assert_eq!(held(&shared), 0);
+    }
 
     /// The peer's window is smaller than the packet, so quinn takes it in parts.
     #[tokio::test]

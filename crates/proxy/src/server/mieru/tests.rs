@@ -17,7 +17,7 @@ use concord_common::{
     UdpPayload, UdpReply,
 };
 use concord_config::listener::{MieruServer, MieruTransport};
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use indexmap::IndexMap;
 use serde_json::json;
@@ -38,6 +38,8 @@ use crate::mieru::packet::{Datagrams, parse_payload};
 use crate::mieru::pattern::{NonceKind, NoncePattern, Pattern};
 use crate::testing::test_env;
 use crate::util::lock;
+
+mod oversized;
 
 struct UdpSeen {
     kind: InboundKind,
@@ -128,11 +130,7 @@ fn build_client(
         "traffic-pattern": traffic_pattern,
         "udp": true,
     });
-    let ProxyParse::Ok(def) =
-        parse_proxy(config.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("mieru outbound config quarantined");
-    };
+    let def = parse_proxy(config.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ctx = BuildCtx::new(
         TrustStore::new(b"", Vec::new()),
         crate::testing::test_tasks(),

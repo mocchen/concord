@@ -112,8 +112,9 @@ fn default_headers() -> [Span; 4] {
     [Span::one(1), Span::one(2), Span::one(3), Span::one(4)]
 }
 
+/// mihomo hands these options to the device as it first connects.
 fn invalid(message: impl Into<String>) -> BuildError {
-    BuildError::invalid(format!("amnezia-wg-option: {}", message.into()))
+    BuildError::unavailable(format!("amnezia-wg-option: {}", message.into()))
 }
 
 impl Settings {
@@ -273,7 +274,11 @@ impl Settings {
         if !opts.header_protection_key.is_empty() {
             let raw = STANDARD
                 .decode(opts.header_protection_key.trim())
-                .map_err(|err| invalid(format!("decode header protection key: {err}")))?;
+                .map_err(|err| {
+                    BuildError::invalid(format!(
+                        "amnezia-wg-option: decode header-protection-key: {err}"
+                    ))
+                })?;
             let key = <[u8; 32]>::try_from(raw.as_slice())
                 .map_err(|_| invalid("header-protection-key should be 32 bytes"))?;
             if self.pad.iter().any(|pad| *pad < NONCE) {
@@ -466,17 +471,18 @@ impl Amnezia {
             0
         };
         let mut datagram = vec![0u8; pad + packet.len() + trailer];
-        rand::rng().fill(datagram.as_mut_slice());
-        if let Some(body) = datagram.get_mut(pad..pad + packet.len()) {
-            body.copy_from_slice(packet);
-            if let Some(slot) = body.get_mut(..4) {
-                slot.copy_from_slice(&header.to_le_bytes());
-            }
-            if (kind == INIT || kind == REPLY)
-                && let Some(macs) = self.peer(destination)
-            {
-                macs.stamp(body, kind == INIT);
-            }
+        let (prefix, rest) = datagram.split_at_mut(pad);
+        let (body, tail) = rest.split_at_mut(packet.len());
+        rand::rng().fill(prefix);
+        rand::rng().fill(tail);
+        body.copy_from_slice(packet);
+        if let Some(slot) = body.get_mut(..4) {
+            slot.copy_from_slice(&header.to_le_bytes());
+        }
+        if (kind == INIT || kind == REPLY)
+            && let Some(macs) = self.peer(destination)
+        {
+            macs.stamp(body, kind == INIT);
         }
         if let Some(mut cipher) = self.cipher(&datagram) {
             let covered = if kind == TRANSPORT {

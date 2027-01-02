@@ -2,15 +2,15 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+pub(super) use concord_common::dns_relay::DNS_TIMEOUT;
 use concord_common::mesh::ask_completed;
 use concord_common::sync::lock;
 use concord_common::{LookupIps, Tasks};
 use concord_platform::Platform;
 use concord_proxy::stack::dns;
 use concord_proxy::stack::{DirectRx, RxReturn, Stack, StackConfig, StackDriver, TAILSCALE_MTU};
-use concord_tailscale::Digest;
+use concord_tailscale::{Certificate, Digest};
 use hickory_proto::rr::RecordType;
 use tokio::sync::watch;
 
@@ -19,10 +19,6 @@ use super::launch::{Attempt, AttemptExit, NodeSlot};
 use super::probe::Probes;
 use super::slot::{ExitReason, GenerationEnv, SlotEvent, TailnetSlot, TunnelUpdate};
 use super::tailnet::{Sink, Wanted, listen_peerapi};
-
-/// mihomo's DNS request timeout, for a query to the node's resolver and for the node's own
-/// lookup of a control or relay host.
-pub(super) const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The node's last wish for its stack, which `supervise` carries out; a node that ends says so
 /// through `AttemptExit` or `SlotEvent::Fail` alone.
@@ -36,7 +32,6 @@ pub(super) struct Bridge {
     platform: Arc<dyn Platform>,
     desired_lock: Mutex<()>,
     desired: watch::Sender<VersionedTarget>,
-    name: Arc<str>,
     /// The node's last complaint, which a dial that gives up waiting reports: a refused auth key
     /// comes only as one.
     complaint: Mutex<Option<String>>,
@@ -55,7 +50,6 @@ impl Bridge {
             platform: start.platform,
             desired_lock: Mutex::new(()),
             desired,
-            name: start.name,
             complaint: Mutex::new(None),
             probes: Probes::default(),
         };
@@ -100,10 +94,6 @@ impl Bridge {
         &self.attempt
     }
 
-    pub(super) fn name(&self) -> &str {
-        &self.name
-    }
-
     pub(super) fn last_complaint(&self) -> Option<String> {
         lock(&self.complaint).clone()
     }
@@ -127,9 +117,13 @@ impl Sink for Bridge {
         self.publish_target_from(|_| true, wanted);
     }
 
+    fn certificate(&self, certificate: Certificate) {
+        let generation = self.attempt.generation;
+        self.slot.set_certificate(generation, certificate);
+    }
+
     fn ended(&self, reason: String) {
         let _ = self.slot.apply(SlotEvent::Fail {
-            attempt_id: self.attempt.id,
             generation: self.attempt.generation,
             reason: ExitReason::NodeFailed(reason),
         });
@@ -144,17 +138,18 @@ pub(crate) enum ExchangeErr {
 }
 
 /// A userspace IP stack bound to one set of Tailscale addresses; the node itself belongs to
-/// `Launch` and `NodeSlot`.
+/// `Bridge` and `NodeSlot`.
 pub(crate) struct Tunnel {
     pub(crate) stack: Arc<Stack>,
     bridge: Arc<Bridge>,
     stack_id: u64,
     addrs: Vec<IpAddr>,
     driver: StackDriver,
+    /// The node's, for what the tunnel's connections need done.
+    pub(crate) tasks: Tasks,
 }
 
 pub(super) struct Start {
-    pub(super) name: Arc<str>,
     pub(super) gen_env: GenerationEnv,
     pub(super) slot: TailnetSlot,
     pub(super) attempt: Attempt,
@@ -185,6 +180,7 @@ impl Tunnel {
             stack_id,
             addrs,
             driver: wired.driver,
+            tasks: tasks.clone(),
         });
         tunnel.carry_node(tasks);
         (tunnel, wired.rx_return)
@@ -204,10 +200,6 @@ impl Tunnel {
 
     pub(super) fn addrs(&self) -> &[IpAddr] {
         &self.addrs
-    }
-
-    pub(super) fn bridge(&self) -> &Bridge {
-        &self.bridge
     }
 
     pub(super) fn usable(&self) -> bool {
@@ -306,6 +298,7 @@ impl Drop for Tunnel {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use concord_common::mesh::MeshLogin;
     use concord_proxy::stack::DirectTx;
@@ -328,8 +321,8 @@ pub(crate) mod tests {
             DirReceipts::default(),
             tracked.tasks.clone(),
         );
-        let gen_env = GenerationEnv::new(env, concord_common::SockOpts::default());
-        let (mut attempt, _) = Attempt::new(1, &tracked.tasks);
+        let gen_env = GenerationEnv::new(env);
+        let (mut attempt, _) = Attempt::new(&tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -340,7 +333,6 @@ pub(crate) mod tests {
         attempt.generation = generation;
         let exit = AttemptExit::for_start(slot.clone(), attempt.clone());
         let start = Start {
-            name: "ts".into(),
             gen_env,
             slot: slot.clone(),
             attempt,
@@ -370,7 +362,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_dial_waits_while_a_login_link_is_fetched_and_fails_with_the_reason_there_is_none() {
         let tracked = crate::testing::Tracked::new();
-        let (start, slot, ..) = test_start_fixture("ts", PathBuf::new(), &tracked.tasks);
+        let (start, slot, ..) = test_start_fixture(PathBuf::new(), &tracked.tasks);
         let (bridge, desired, _exit) = Bridge::new(start);
         let wait = || slot.tunnel_for_gen(1, Duration::from_millis(50));
         let refused = |outcome: Result<_, crate::slot::TunnelGenErr>| match outcome {
@@ -397,7 +389,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_start_fixture(
-        name: &str,
         dir: PathBuf,
         tasks: &Tasks,
     ) -> (Start, TailnetSlot, Attempt, Tasks) {
@@ -407,8 +398,8 @@ pub(crate) mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let gen_env = GenerationEnv::new(test_env(), concord_common::SockOpts::default());
-        let (mut attempt, node_tasks) = Attempt::new(1, tasks);
+        let gen_env = GenerationEnv::new(test_env());
+        let (mut attempt, node_tasks) = Attempt::new(tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -419,7 +410,6 @@ pub(crate) mod tests {
         attempt.generation = generation;
         let exit = AttemptExit::for_start(slot.clone(), attempt.clone());
         let start = Start {
-            name: name.into(),
             gen_env,
             slot: slot.clone(),
             attempt: attempt.clone(),
@@ -429,8 +419,8 @@ pub(crate) mod tests {
         (start, slot, attempt, node_tasks)
     }
 
-    fn test_bridge(name: &str, tasks: &Tasks) -> (Arc<Bridge>, AttemptExit) {
-        let (start, _, attempt, _) = test_start_fixture(name, PathBuf::new(), tasks);
+    fn test_bridge(tasks: &Tasks) -> (Arc<Bridge>, AttemptExit) {
+        let (start, _, attempt, _) = test_start_fixture(PathBuf::new(), tasks);
         let (bridge, _desired, exit) = Bridge::new(start);
         let node = TestNode::new(Arc::new(TestState::default()));
         assert!(attempt.node.launch(|| node.ready()).is_some());
@@ -488,7 +478,7 @@ pub(crate) mod tests {
             .build()
             .unwrap();
         waiting.block_on(async {
-            let (bridge, _exit) = test_bridge("ts-drain", &tracked.tasks);
+            let (bridge, _exit) = test_bridge(&tracked.tasks);
             let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
             let (release_tx, release_rx) = std_mpsc::sync_channel(1);
             let closed = Arc::new(AtomicBool::new(false));

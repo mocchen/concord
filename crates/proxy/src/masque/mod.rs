@@ -140,10 +140,9 @@ pub(crate) fn build(
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     let egress = Egress::new(&def.name, &def.common);
     let config = Config::new(opts, egress.clone(), ctx)?;
-    let udp = def.common.udp && opts.network != MasqueNetwork::H3L4Proxy;
     Ok(Arc::new(Masque {
-        info: egress.info(def.kind.outbound_kind(), &opts.server, opts.port, udp),
-        l4_dns: RemoteDns::new(config.dns.clone(), true),
+        info: egress.info(def, &opts.server, opts.port),
+        l4_dns: RemoteDns::new(config.dns.clone()),
         egress,
         config,
         ip: SessionSlot::default(),

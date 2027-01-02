@@ -150,6 +150,7 @@ pub(crate) fn build(
         rules: filter,
         dns,
         withheld: tailnet.dns.exit_node_filtered_set.clone(),
+        cert_name: cert_name(tailnet),
         relays: Arc::new(rules::relay_map(&tailnet.relays)),
         silent: tailnet.own.cap_map.contains_key(SILENT_DISCO),
         transport: if tailnet.own.cap_map.contains_key(ONLY_TCP_443) {
@@ -175,6 +176,16 @@ pub(crate) fn build(
         exit_wanted: wanted,
         unmeasured,
     }
+}
+
+fn cert_name(tailnet: &Tailnet) -> Option<Arc<str>> {
+    let own = bare_name(&tailnet.own);
+    let mut offered = tailnet.dns.cert_domains.iter();
+    offered.any(|name| name == own).then(|| own.into())
+}
+
+fn bare_name(node: &Node) -> &str {
+    node.name.strip_suffix('.').unwrap_or(&node.name)
 }
 
 pub(crate) fn own_expired(tailnet: &Tailnet, now: OffsetDateTime) -> bool {
@@ -380,14 +391,10 @@ fn is_named(fqdn: &str, suffix: &str, text: &str) -> bool {
         || (base == full && full.split_once('.').is_some_and(|(host, _)| same(host)))
 }
 
-/// Without `built` the node has no network to show.
-pub(crate) fn digest(tailnet: &Tailnet, built: Option<&Built>, state: BackendState) -> Digest {
-    let Some(built) = built else {
-        return Digest::of_state(state);
-    };
+pub(crate) fn digest(tailnet: &Tailnet, built: &Built) -> Digest {
     let own = single_addrs(&tailnet.own).next().map(|_| {
         let mut own = peer_digest(&tailnet.own, tailnet.own.expired, false);
-        own.online = state == BackendState::Running;
+        own.online = true;
         own
     });
     let admitted = tailnet.peers.iter();
@@ -400,13 +407,14 @@ pub(crate) fn digest(tailnet: &Tailnet, built: Option<&Built>, state: BackendSta
     let exit = built.map.peers.iter().find(|peer| Some(peer.id) == exit);
     let dns = digest_dns(&tailnet.dns, &built.map.dns, own.iter().chain(&peers));
     Digest {
-        state,
+        state: BackendState::Running,
         tailnet: tailnet.domain.clone(),
         exit_node: exit.map_or_else(String::new, |peer| peer.stable_id.to_string()),
         exit_wanted: built.exit_wanted,
         own,
         peers,
         dns,
+        cert_name: built.map.cert_name.clone(),
     }
 }
 
@@ -416,7 +424,7 @@ fn peer_digest(node: &Node, expired: bool, accept_routes: bool) -> DigestPeer {
     let mut peer = DigestPeer {
         id: node.stable_id.clone(),
         name: node.hostinfo.hostname.clone(),
-        dns_name: node.name.strip_suffix('.').unwrap_or(&node.name).to_owned(),
+        dns_name: bare_name(node).to_owned(),
         addrs: single_addrs(node)
             .filter(|&a| assigned_by_tailscale(a))
             .collect(),
@@ -547,6 +555,7 @@ mod tests {
             accept_routes,
             exit_node: exit_node.into(),
             exit_node_allow_lan_access: false,
+            https: Default::default(),
         }
     }
 
@@ -588,7 +597,7 @@ mod tests {
         assert_eq!(built.map.peers[0].id, NodeId(2));
         assert_eq!(built.due.unwrap().unix_timestamp(), NOW + 3600);
         assert!(!built.map.dns.hosts.contains_key("host1.t.ts.net"));
-        let shown = digest(&tailnet, Some(&built), BackendState::Running);
+        let shown = digest(&tailnet, &built);
         assert_eq!(shown.peers.len(), 2);
         assert!(!own_expired(&tailnet, now()));
     }
@@ -611,7 +620,7 @@ mod tests {
             ["100.64.0.1/32", "100.100.1.1/32"]
         );
         assert!(off.map.peers[0].routes.is_empty());
-        let shown = digest(&tailnet, Some(&off), BackendState::Running);
+        let shown = digest(&tailnet, &off);
         assert_eq!(shown.peers[0].hosted_addrs.len(), 1);
         assert!(shown.peers[0].routes.is_empty());
 
@@ -646,7 +655,7 @@ mod tests {
             let built = built(&tailnet, &config, None);
             assert_eq!(built.map.exit, None, "{text}");
             assert!(built.complaint.is_some());
-            let shown = digest(&tailnet, Some(&built), BackendState::Running);
+            let shown = digest(&tailnet, &built);
             assert!(shown.exit_wanted && shown.exit_node.is_empty());
         }
     }
@@ -800,7 +809,7 @@ mod tests {
             ["100.64.0.100/32", "100.100.0.1/32"]
         );
         assert_eq!(built.map.own.addrs.len(), 1);
-        let shown = digest(&tailnet, Some(&built), BackendState::Running);
+        let shown = digest(&tailnet, &built);
         assert_eq!(shown.peers.len(), 1);
     }
 
@@ -810,7 +819,7 @@ mod tests {
 
     fn shown(tailnet: &Tailnet, config: &NodeConfig) -> Digest {
         let built = built(tailnet, config, None);
-        digest(tailnet, Some(&built), BackendState::Running)
+        digest(tailnet, &built)
     }
 
     #[test]

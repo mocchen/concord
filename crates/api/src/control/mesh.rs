@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::{CONTROL_TIMEOUT, MeshControl};
+use concord_common::mesh::{CONTROL_TIMEOUT, HttpsPermit, MeshControl};
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
 
@@ -63,14 +63,29 @@ impl Control {
         Ok(Empty {})
     }
 
-    pub(super) async fn mesh_login(&self, params: MeshParams) -> Result<Empty, ApiError> {
+    pub(super) async fn mesh_login(&self, params: MeshLoginParams) -> Result<Empty, ApiError> {
         let mesh = self.mesh(params.network);
-        mesh.control.login().await.map_err(|err| match err.kind() {
+        let asked = mesh.control.login(convert::mesh_login_by(params.by));
+        asked.await.map_err(|err| match err.kind() {
             io::ErrorKind::Unsupported => {
                 ApiError::unsupported_capability(mesh.target, err.to_string())
             }
             _ => map_control_err(mesh.target, None, err),
         })?;
+        Ok(Empty {})
+    }
+
+    pub(super) async fn mesh_set_https(
+        &self,
+        params: MeshSetHttpsParams,
+    ) -> Result<Empty, ApiError> {
+        let asked = params.https.map(convert::https_permit);
+        let permit = asked.clone().filter(HttpsPermit::is_valid);
+        let refused = asked.is_some() && permit.is_none();
+        self.mesh(params.network).control.set_https(permit);
+        if refused {
+            return Err(ApiError::invalid_field("https.name", "not a domain name"));
+        }
         Ok(Empty {})
     }
 
@@ -114,6 +129,7 @@ mod tests {
     use concord_proto::ErrorData;
     use concord_proto::types::*;
     use futures_util::{FutureExt, StreamExt};
+    use serde_json::json;
     use tokio::sync::watch;
     use tokio::time::timeout;
 
@@ -122,6 +138,10 @@ mod tests {
     const TAILSCALE: MeshParams = MeshParams {
         network: MeshNetwork::Tailscale,
     };
+
+    fn login(json: serde_json::Value) -> MeshLoginParams {
+        serde_json::from_value(json).unwrap()
+    }
 
     fn watching() -> MeshWatchParams {
         MeshWatchParams {
@@ -199,12 +219,17 @@ mod tests {
             })
         }
 
-        async fn login(&self) -> io::Result<()> {
+        async fn login(&self, by: core::MeshLoginBy) -> io::Result<()> {
             if lock(&self.status).state != core::MeshState::NeedsLogin {
                 return Err(io::Error::from(io::ErrorKind::NotConnected));
             }
-            lock(&self.asked).push("login".into());
+            lock(&self.asked).push(format!("login by {by:?}"));
             Ok(())
+        }
+
+        fn set_https(&self, permit: Option<core::HttpsPermit>) {
+            let name = permit.map(|permit| permit.name);
+            lock(&self.asked).push(format!("https for {name:?}"));
         }
 
         async fn ping(
@@ -310,6 +335,8 @@ mod tests {
         async fn ping(&self, _: IpAddr, _: tokio::time::Instant) -> io::Result<core::MeshPing> {
             Err(io::ErrorKind::Unsupported.into())
         }
+
+        fn set_https(&self, _: Option<core::HttpsPermit>) {}
     }
 
     #[tokio::test]
@@ -342,17 +369,20 @@ mod tests {
     async fn login_asks_the_network_and_says_when_it_cannot() {
         let tailnet = Tailnet::waiting_for_login();
         let control = control_with(tailnet.clone());
-        control.mesh_login(TAILSCALE).await.unwrap();
-        assert_eq!(*lock(&tailnet.asked), ["login"]);
+        let by_link = login(json!({ "network": "tailscale" }));
+        control.mesh_login(by_link.clone()).await.unwrap();
+        let by_key = login(json!({ "network": "tailscale", "by": "authKey" }));
+        control.mesh_login(by_key).await.unwrap();
+        assert_eq!(*lock(&tailnet.asked), ["login by Link", "login by AuthKey"]);
 
         tailnet.stopped();
-        let refused = control.mesh_login(TAILSCALE).await.unwrap_err();
+        let refused = control.mesh_login(by_link.clone()).await.unwrap_err();
         assert!(
             matches!(&refused.data, ErrorData::Unavailable { target } if target.as_deref() == Some("mesh.tailscale"))
         );
 
         let unsupported = control_with(Arc::new(Keyed))
-            .mesh_login(TAILSCALE)
+            .mesh_login(by_link)
             .await
             .unwrap_err();
         assert!(

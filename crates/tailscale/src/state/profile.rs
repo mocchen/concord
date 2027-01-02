@@ -209,8 +209,11 @@ pub(super) fn set_machine_key(file: &mut Document, key: &MachineKeyPair) {
     file.set_bytes(MACHINE_KEY, key.export().to_string().as_bytes());
 }
 
-pub(super) fn retire(file: &mut Document, hash: &[u8; 32]) {
-    file.set_bytes(RETIRED, hash);
+pub(super) fn set_retired(file: &mut Document, hash: Option<&[u8; 32]>) {
+    match hash {
+        Some(hash) => file.set_bytes(RETIRED, hash),
+        None => file.remove(RETIRED),
+    }
 }
 
 pub(super) fn log_out(file: &mut Document) -> Result<(), Unusable> {
@@ -495,6 +498,7 @@ pub(super) mod tests {
             accept_routes: true,
             exit_node: String::new(),
             exit_node_allow_lan_access: false,
+            https: Default::default(),
         }
     }
 

@@ -6,10 +6,11 @@ use concord_engine::{
 };
 use concord_proto::ApiError;
 use concord_proto::types::*;
+use futures_util::stream::BoxStream;
 
 use super::{Control, core_error, data_error};
 use crate::convert;
-use crate::stream::{EventStream, Subscription};
+use crate::stream::Subscription;
 use crate::watch as streams;
 
 fn member((node, state): (NodeView, NodeStateView)) -> (NodeInfo, ProxyState) {
@@ -74,10 +75,11 @@ impl Control {
         &self,
         params: ProxyStatesParams,
     ) -> Result<ProxyStates, ApiError> {
+        let most = params.history.map_or(usize::MAX, |most| most as usize);
         Ok(ProxyStates {
             proxies: self
                 .engine
-                .node_states(params.names.as_deref())
+                .node_states(params.names.as_deref(), most)
                 .into_iter()
                 .map(convert::proxy_state)
                 .collect(),
@@ -157,22 +159,22 @@ impl Control {
         DelayResult { name, url, value }
     }
 
-    /// Tests `targets`, `concurrency` at a time.
+    /// Tests `targets`, `width` at a time.
     pub fn delay_run_of(
         &self,
         targets: Vec<(String, DelayTarget)>,
         url: Option<String>,
         expected: StatusRanges,
         timeout: u64,
-        concurrency: Option<u32>,
-    ) -> EventStream<DelayRunEvent> {
+        width: usize,
+    ) -> BoxStream<'static, (String, i32)> {
         streams::delay_run(
             self.engine.clone(),
             targets,
             url.unwrap_or_default(),
             expected,
             timeout,
-            concurrency,
+            width,
         )
     }
 

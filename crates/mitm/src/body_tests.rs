@@ -731,7 +731,8 @@ fn each_replacement_of_a_rule_is_charged_beside_the_one_it_reads() {
     assert!(lease.ensure(400));
     let fallback = lease.clone();
     let input = Bytes::from(vec![b'a'; 400]);
-    let rule = crate::rules::parse_body_rewrite("http-response ^http:// a bb bb cc").unwrap();
+    let rule =
+        crate::rules::testkit::parse_body_rewrite("http-response ^http:// a bb bb cc").unwrap();
     let done = apply_rules(Content::Plain(input), &[Arc::new(rule)], 4096, lease);
     let (_, lease) = done.unwrap();
     // The input, the first output of 800 and the second of 800 were alive together.
@@ -763,7 +764,8 @@ async fn the_buffers_of_one_body_are_charged_together() {
     let alive = wire_len + decoded_len(&content);
     assert!(pool.used() >= alive, "{} < {alive}", pool.used());
 
-    let rule = crate::rules::parse_body_rewrite("http-response ^http:// a bb c d").unwrap();
+    let rule =
+        crate::rules::testkit::parse_body_rewrite("http-response ^http:// a bb c d").unwrap();
     let (outcome, lease) = apply_rules(content, &[Arc::new(rule)], 1024, lease).unwrap();
     let crate::rewrite::RewriteOutcome::Rewritten(out) = outcome else {
         panic!("expected Rewritten");
@@ -963,5 +965,67 @@ async fn reading_a_body_says_whether_the_limit_or_the_pool_stopped_it() {
         let mut body = ExchangeBody::open(stream, None, test_lease(pool));
         let read = body.read_whole(Coding::Identity, limit).await.unwrap();
         assert_eq!(read.err(), Some(why));
+    }
+}
+
+#[tokio::test]
+async fn a_loon_rewrite_puts_a_json_object_in_the_response() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use concord_config::mitm::MitmDef;
+    use concord_config::mitm::module::{Environment, ModuleInput, ModuleLimit, read_module};
+    use concord_config::mitm::modules::{AppliedModule, ModuleSpec, compose};
+    use serde_json::{Value, json};
+
+    use crate::config::RawConfig;
+    use crate::testing::{Handler, Reply, rig_for, start_server};
+
+    let handler: Handler = Arc::new(|_| {
+        Reply::ok(r#"{"code":0,"data":{"ads":[1,2]}}"#).with("Content-Type", "application/json")
+    });
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let rig = rig_for(&server, None);
+    let text = r#"[Rewrite]
+response if ${url} ~= /^https:\/\/example\.test\/app\/config\/get$/i then response.json.replace("data", {})
+response if ${url} ~= /^https?:\/\/example\.test\/app\/start/i then response.json.replace(["code", "data"], [{"n": -1.5}, {"a": {"b": [null, "\\(1) ${x} 中"]}}])
+"#;
+    let none = BTreeMap::new();
+    let def = read_module(
+        text,
+        &ModuleInput {
+            arguments: &none,
+            attachments: &none,
+            environment: &Environment::current(String::new(), String::new()),
+            limit: ModuleLimit::default(),
+        },
+    )
+    .unwrap();
+    let module = AppliedModule {
+        spec: ModuleSpec::default(),
+        text: text.to_string(),
+        def,
+        problem: None,
+        refused_rules: Vec::new(),
+    };
+    let own =
+        json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true});
+    let own = MitmDef::read(&serde_json::from_value::<RawConfig>(own).unwrap());
+    let errors = rig.config_def(compose(&own, &[module], |_| None)).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = rig.client().await;
+    for (path, want) in [
+        ("/app/config/get", json!({"code": 0, "data": {}})),
+        (
+            "/app/start",
+            json!({"code": {"n": -1.5}, "data": {"a": {"b": [null, "\\(1) ${x} 中"]}}}),
+        ),
+    ] {
+        let body = client.get(path).await.body;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            want,
+            "{path}"
+        );
     }
 }

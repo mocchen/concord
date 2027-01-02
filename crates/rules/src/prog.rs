@@ -37,6 +37,8 @@ pub(crate) enum Op {
     Domain(u32),
     Ip(u32),
     Url(u32),
+    /// The rules of modules end ahead of this one. Only there when one of them matches names.
+    ModulesEnd(u32),
 }
 
 /// One compiled rule list: the main list, a sub-rule list, or a classical rule set.
@@ -97,11 +99,7 @@ impl Prog {
                     let Some(run) = self.ip_runs.get(*run as usize) else {
                         continue;
                     };
-                    let ip = if run.src {
-                        ev.src_ip()
-                    } else {
-                        ev.dst_ip(run.resolves)?
-                    };
+                    let ip = ev.ip(run.src, run.resolves)?;
                     unknown |= ev.unknown;
                     if ip.is_some_and(|ip| run.next_from(ip, run.start).is_some()) {
                         return Ok(true);
@@ -123,6 +121,7 @@ impl Prog {
                         }
                     }
                 }
+                Op::ModulesEnd(_) => {}
             }
         }
         ev.unknown = unknown;

@@ -5,8 +5,8 @@ mod composition;
 
 pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify_sub_rules};
 
-use concord_common::InboundKind;
 use concord_common::domain::lowercase;
+use concord_common::{FlowProtocol, InboundKind, RuleKind};
 
 use crate::error::{ConfigError, Result};
 use crate::filter;
@@ -78,6 +78,8 @@ pub enum Cond {
     UrlRegex(String),
     /// A `*`/`?` pattern over the request's User-Agent header, case-sensitive.
     UserAgent(String),
+    /// Left undecided by a flow that does not tell in time what it carries.
+    Protocol(FlowProtocol),
     And(Vec<Cond>),
     Or(Vec<Cond>),
     Not(Box<Cond>),
@@ -99,49 +101,78 @@ pub enum Cond {
 }
 
 impl Cond {
+    /// As a config spells it. `IP-CIDR6` keeps its own name, which [`Self::kind`] folds.
     pub fn type_name(&self) -> &'static str {
         match self {
-            Cond::Domain(_) => "DOMAIN",
-            Cond::DomainSuffix(_) => "DOMAIN-SUFFIX",
-            Cond::DomainKeyword(_) => "DOMAIN-KEYWORD",
-            Cond::DomainRegex(_) => "DOMAIN-REGEX",
-            Cond::DomainWildcard(_) => "DOMAIN-WILDCARD",
-            Cond::GeoSite(_) => "GEOSITE",
-            Cond::GeoIp(_) => "GEOIP",
-            Cond::SrcGeoIp(_) => "SRC-GEOIP",
-            Cond::IpAsn(_) => "IP-ASN",
-            Cond::SrcIpAsn(_) => "SRC-IP-ASN",
-            Cond::IpCidr(_) => "IP-CIDR",
             Cond::IpCidr6(_) => "IP-CIDR6",
-            Cond::SrcIpCidr(_) => "SRC-IP-CIDR",
-            Cond::IpSuffix(_) => "IP-SUFFIX",
-            Cond::SrcIpSuffix(_) => "SRC-IP-SUFFIX",
-            Cond::SrcPort(_) => "SRC-PORT",
-            Cond::DstPort(_) => "DST-PORT",
-            Cond::InPort(_) => "IN-PORT",
-            Cond::Dscp(_) => "DSCP",
-            Cond::ProcessName(_) => "PROCESS-NAME",
-            Cond::ProcessPath(_) => "PROCESS-PATH",
-            Cond::ProcessNameRegex(_) => "PROCESS-NAME-REGEX",
-            Cond::ProcessPathRegex(_) => "PROCESS-PATH-REGEX",
-            Cond::ProcessNameWildcard(_) => "PROCESS-NAME-WILDCARD",
-            Cond::ProcessPathWildcard(_) => "PROCESS-PATH-WILDCARD",
-            Cond::Network(_) => "NETWORK",
-            Cond::Uid(_) => "UID",
-            Cond::InType(_) => "IN-TYPE",
-            Cond::InUser(_) => "IN-USER",
-            Cond::InName(_) => "IN-NAME",
-            Cond::RematchName(_) => "REMATCH-NAME",
-            Cond::UrlRegex(_) => "URL-REGEX",
-            Cond::UserAgent(_) => "USER-AGENT",
-            Cond::And(_) => "AND",
-            Cond::Or(_) => "OR",
-            Cond::Not(_) => "NOT",
-            Cond::RuleSet(_) => "RULE-SET",
-            Cond::SubRule(_) => "SUB-RULE",
-            Cond::Script { .. } => "SCRIPT",
-            Cond::Match => "MATCH",
             Cond::Flagged { cond, .. } => cond.type_name(),
+            _ => self.kind(false).config_name(),
+        }
+    }
+
+    /// Whether it holds a domain pattern of its own.
+    pub fn is_domain(&self) -> bool {
+        matches!(
+            self,
+            Cond::Domain(_)
+                | Cond::DomainSuffix(_)
+                | Cond::DomainKeyword(_)
+                | Cond::DomainWildcard(_)
+                | Cond::DomainRegex(_)
+        )
+    }
+
+    /// `src` is the rule's `src` parameter, which turns `GEOIP`, `IP-CIDR` and
+    /// the like into their source variants.
+    pub fn kind(&self, src: bool) -> RuleKind {
+        match self {
+            Cond::Domain(_) => RuleKind::Domain,
+            Cond::DomainSuffix(_) => RuleKind::DomainSuffix,
+            Cond::DomainKeyword(_) => RuleKind::DomainKeyword,
+            Cond::DomainRegex(_) => RuleKind::DomainRegex,
+            Cond::DomainWildcard(_) => RuleKind::DomainWildcard,
+            Cond::GeoSite(_) => RuleKind::GeoSite,
+            Cond::GeoIp(_) if src => RuleKind::SrcGeoIp,
+            Cond::GeoIp(_) => RuleKind::GeoIp,
+            Cond::SrcGeoIp(_) => RuleKind::SrcGeoIp,
+            Cond::IpAsn(_) if src => RuleKind::SrcIpAsn,
+            Cond::IpAsn(_) => RuleKind::IpAsn,
+            Cond::SrcIpAsn(_) => RuleKind::SrcIpAsn,
+            Cond::IpCidr(_) | Cond::IpCidr6(_) if src => RuleKind::SrcIpCidr,
+            Cond::IpCidr(_) | Cond::IpCidr6(_) => RuleKind::IpCidr,
+            Cond::SrcIpCidr(_) => RuleKind::SrcIpCidr,
+            Cond::IpSuffix(_) if src => RuleKind::SrcIpSuffix,
+            Cond::IpSuffix(_) => RuleKind::IpSuffix,
+            Cond::SrcIpSuffix(_) => RuleKind::SrcIpSuffix,
+            Cond::SrcPort(_) => RuleKind::SrcPort,
+            Cond::DstPort(_) => RuleKind::DstPort,
+            Cond::InPort(_) => RuleKind::InPort,
+            Cond::Dscp(_) => RuleKind::Dscp,
+            Cond::ProcessName(_) => RuleKind::ProcessName,
+            Cond::ProcessPath(_) => RuleKind::ProcessPath,
+            Cond::ProcessNameRegex(_) => RuleKind::ProcessNameRegex,
+            Cond::ProcessPathRegex(_) => RuleKind::ProcessPathRegex,
+            Cond::ProcessNameWildcard(_) => RuleKind::ProcessNameWildcard,
+            Cond::ProcessPathWildcard(_) => RuleKind::ProcessPathWildcard,
+            Cond::Network(_) => RuleKind::Network,
+            Cond::Uid(_) => RuleKind::Uid,
+            Cond::InType(_) => RuleKind::InType,
+            Cond::InUser(_) => RuleKind::InUser,
+            Cond::InName(_) => RuleKind::InName,
+            Cond::RematchName(_) => RuleKind::RematchName,
+            Cond::UrlRegex(_) => RuleKind::UrlRegex,
+            Cond::UserAgent(_) => RuleKind::UserAgent,
+            Cond::Protocol(_) => RuleKind::Protocol,
+            Cond::Script { .. } => RuleKind::Script,
+            Cond::And(_) => RuleKind::And,
+            Cond::Or(_) => RuleKind::Or,
+            Cond::Not(_) => RuleKind::Not,
+            Cond::RuleSet(_) => RuleKind::RuleSet,
+            Cond::SubRule(_) => RuleKind::SubRules,
+            Cond::Match => RuleKind::Match,
+            Cond::Flagged {
+                cond, src: flagged, ..
+            } => cond.kind(src || *flagged),
         }
     }
 
@@ -214,6 +245,8 @@ impl fmt::Display for RuleDef {
 pub struct RuleLines {
     text: String,
     ends: Vec<usize>,
+    /// How many of the first lines are rules of modules.
+    pub of_modules: usize,
 }
 
 impl RuleLines {
@@ -221,6 +254,7 @@ impl RuleLines {
         RuleLines {
             text: String::with_capacity(bytes),
             ends: Vec::new(),
+            of_modules: 0,
         }
     }
 
@@ -248,6 +282,11 @@ impl RuleLines {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
         (0..self.len()).map(|index| self.get(index).unwrap_or_default())
+    }
+
+    /// The sequence the lines were written as.
+    pub fn to_values(&self) -> Vec<serde_json::Value> {
+        self.iter().map(serde_json::Value::from).collect()
     }
 
     pub fn shrink_to_fit(&mut self) {
@@ -315,6 +354,7 @@ pub const T1_RULE_TYPES: &[&str] = &[
     "REMATCH-NAME",
     "URL-REGEX",
     "USER-AGENT",
+    "PROTOCOL",
     "SCRIPT",
 ];
 
@@ -322,15 +362,18 @@ pub fn rule_type_names() -> impl Iterator<Item = &'static str> {
     T0_RULE_TYPES.iter().chain(T1_RULE_TYPES).copied()
 }
 
-struct Parts<'a> {
-    kind: Cow<'a, str>,
+/// The fields of a rule line, each without the spaces around it.
+pub struct RuleParts<'a> {
+    pub kind: Cow<'a, str>,
     implicit_src_ip: Option<fn(&str) -> Result<Cond>>,
-    payload: Cow<'a, str>,
-    target: &'a str,
-    params: Vec<&'a str>,
+    pub payload: Cow<'a, str>,
+    /// Whether the line double-quotes the payload, which leaves the quotes out.
+    pub quoted: bool,
+    pub target: &'a str,
+    pub params: Vec<&'a str>,
 }
 
-impl<'a> Parts<'a> {
+impl<'a> RuleParts<'a> {
     fn read_tail(&mut self, mut tail: impl Iterator<Item = &'a str>, need_target: bool) {
         if need_target {
             self.target = tail.next().unwrap_or_default();
@@ -372,16 +415,18 @@ fn split_quoted(rest: &str) -> Option<(&str, Option<&str>)> {
     Some((body.get(..at)?, after.strip_prefix(',')))
 }
 
-fn split_rule(line: &str, need_target: bool) -> Parts<'_> {
+/// `need_target` is false for a line that names none, as in a classical rule-set.
+pub fn split_rule(line: &str, need_target: bool) -> RuleParts<'_> {
     let (head, rest) = match line.split_once(',') {
         Some((head, rest)) => (head, Some(rest)),
         None => (line, None),
     };
     let kind = uppercase(field(head));
-    let mut parts = Parts {
+    let mut parts = RuleParts {
         implicit_src_ip: implicit_src_ip(&kind),
         kind,
         payload: Cow::Borrowed(""),
+        quoted: false,
         target: "",
         params: Vec::new(),
     };
@@ -392,6 +437,7 @@ fn split_rule(line: &str, need_target: bool) -> Parts<'_> {
         && let Some((payload, tail)) = split_quoted(rest)
     {
         parts.payload = Cow::Borrowed(payload);
+        parts.quoted = true;
         parts.read_tail(tail.into_iter().flat_map(fields), need_target);
         return parts;
     }
@@ -409,7 +455,10 @@ fn split_rule(line: &str, need_target: bool) -> Parts<'_> {
                 body = before;
             }
             if let Some(body) = body {
-                parts.payload = Cow::Owned(fields(body).collect::<Vec<_>>().join(","));
+                parts.payload = match parts.kind.as_ref() {
+                    "NOT" | "OR" | "AND" | "SUB-RULE" => Cow::Borrowed(field(body)),
+                    _ => Cow::Owned(fields(body).collect::<Vec<_>>().join(",")),
+                };
             }
         }
         _ => {
@@ -446,7 +495,7 @@ pub fn parse_entry(entry: &str) -> Result<RuleDef> {
     rule_of(parts, entry)
 }
 
-fn rule_of(parts: Parts<'_>, line: &str) -> Result<RuleDef> {
+fn rule_of(parts: RuleParts<'_>, line: &str) -> Result<RuleDef> {
     let cond = build_cond(&parts, MAX_RULE_NESTING)?;
     let (src, no_resolve) = match parts.kind.as_ref() {
         "MATCH" => (false, false),
@@ -543,7 +592,18 @@ fn is_in_type(name: &str) -> bool {
     matches!(name, "SUDOKU" | "SOCKS") || InboundKind::ALL.iter().any(read)
 }
 
-fn build_cond(parts: &Parts<'_>, remaining: usize) -> Result<Cond> {
+pub(crate) fn protocol(name: &str) -> Result<Cond> {
+    Ok(match name.to_ascii_uppercase().as_str() {
+        "TCP" => Cond::Network(NetworkKind::Tcp),
+        "UDP" => Cond::Network(NetworkKind::Udp),
+        _ => Cond::Protocol(
+            FlowProtocol::named(name)
+                .ok_or_else(|| ConfigError::new(format!("unsupported protocol: {name}")))?,
+        ),
+    })
+}
+
+fn build_cond(parts: &RuleParts<'_>, remaining: usize) -> Result<Cond> {
     let remaining = descend(remaining)?;
     let (kind, payload) = (parts.kind.as_ref(), parts.payload.as_ref());
     if kind != "MATCH" && payload.is_empty() {
@@ -640,6 +700,7 @@ fn build_cond(parts: &Parts<'_>, remaining: usize) -> Result<Cond> {
             Cond::UrlRegex(owned())
         }
         "USER-AGENT" => Cond::UserAgent(owned()),
+        "PROTOCOL" => protocol(payload)?,
         "SCRIPT" => Cond::Script {
             name: owned(),
             requires_resolve: parts.params.contains(&REQUIRES_RESOLVE),
@@ -763,6 +824,19 @@ mod tests {
     }
 
     #[test]
+    fn a_protocol_is_a_network_or_what_a_flow_carries() {
+        for (name, cond) in [
+            ("TCP", Cond::Network(NetworkKind::Tcp)),
+            ("udp", Cond::Network(NetworkKind::Udp)),
+            ("https", Cond::Protocol(FlowProtocol::Https)),
+            ("DOH3", Cond::Protocol(FlowProtocol::Doh3)),
+        ] {
+            assert_eq!(ok(&format!("PROTOCOL,{name},DIRECT")).cond, cond, "{name}");
+        }
+        assert!(err("PROTOCOL,GOPHER,DIRECT").contains("unsupported protocol: GOPHER"));
+    }
+
+    #[test]
     fn http_rules_take_a_quoted_payload() {
         let rule = ok(r#"URL-REGEX,"^http:\/\/a\.com\/(x|y),?z",REJECT-TINYGIF"#);
         assert_eq!(
@@ -785,6 +859,20 @@ mod tests {
                 Cond::UrlRegex(r"^http:\/\/.+\/amdc\/(a|b)\)".into()),
                 Cond::UserAgent("Alibaba*".into()),
             ])
+        );
+        let agent = Cond::UserAgent("*(KHTML, like Gecko)*".into());
+        let quoted = r#"(USER-AGENT , "*(KHTML, like Gecko)*")"#;
+        assert_eq!(
+            ok(&format!("AND, ( (DOMAIN, a.com) , {quoted} ) , REJECT")).cond,
+            Cond::And(vec![Cond::Domain("a.com".into()), agent.clone()])
+        );
+        assert_eq!(
+            parse_entry(&format!("OR,((NOT,({quoted})))")).unwrap().cond,
+            Cond::Or(vec![Cond::Not(Box::new(agent.clone()))])
+        );
+        assert_eq!(
+            ok(&format!("SUB-RULE, {quoted} , inner")).cond,
+            Cond::SubRule(Box::new(agent))
         );
         assert!(parse_rule("URL-REGEX,^a(b,DIRECT").is_err());
         assert_eq!(
@@ -1032,6 +1120,6 @@ mod tests {
 
     #[test]
     fn thirty_nine_types_are_known() {
-        assert_eq!(rule_type_names().count(), 40);
+        assert_eq!(rule_type_names().count(), 41);
     }
 }

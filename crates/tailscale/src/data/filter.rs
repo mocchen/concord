@@ -1,7 +1,9 @@
 //! Which packets pass, by the tailnet's access rules and by the flows this node opened.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use concord_common::lru::LruCache;
+use concord_common::mesh::PEERAPI_PORT;
 
 use super::packet::{Fragment, ICMPV4, ICMPV6, Parsed, SCTP, TCP, TSMP, UDP};
 use crate::types::{Own, Rule, Target};
@@ -24,27 +26,11 @@ pub(crate) enum Verdict {
     Drop(&'static str),
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PeerApiPorts {
-    pub(crate) v4: Option<u16>,
-    pub(crate) v6: Option<u16>,
-}
-
-impl PeerApiPorts {
-    pub(crate) fn at(self, addr: IpAddr) -> Option<u16> {
-        match addr {
-            IpAddr::V4(_) => self.v4,
-            IpAddr::V6(_) => self.v6,
-        }
-    }
-}
-
-#[derive(Default)]
 pub(crate) struct Filter {
     /// None until the first install: nothing comes in.
     policy: Option<Policy>,
-    flows: Flows,
-    jailed_flows: Flows,
+    flows: LruCache<Flow, ()>,
+    jailed_flows: LruCache<Flow, ()>,
 }
 
 struct Policy {
@@ -52,23 +38,31 @@ struct Policy {
     local: Vec<Prefix>,
     v4: Vec<Rule>,
     v6: Vec<Rule>,
-    peer_api: PeerApiPorts,
 }
 
 impl Filter {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            policy: None,
+            flows: LruCache::new(FLOW_CAPACITY),
+            jailed_flows: LruCache::new(FLOW_CAPACITY),
+        }
     }
 
     /// Keeps the flows: a new key or new rules do not break an exchange under way.
-    pub(crate) fn install(&mut self, own: &Own, rules: &[Rule], peer_api: PeerApiPorts) {
+    pub(crate) fn install(&mut self, own: &Own, rules: &[Rule]) {
         self.policy = Some(Policy {
             addrs: own.addrs.clone(),
             local: own.local.clone(),
             v4: of_family(rules, true),
             v6: of_family(rules, false),
-            peer_api,
         });
+    }
+
+    /// Whether this node has an address of `dst`'s family, at which peers reach its peer API.
+    pub(crate) fn serves_peer_api(&self, dst: IpAddr) -> bool {
+        let mut addrs = self.policy.iter().flat_map(|policy| &policy.addrs);
+        addrs.any(|addr| addr.is_ipv4() == dst.is_ipv4())
     }
 
     /// Forgets the flows as well, for another identity.
@@ -97,7 +91,10 @@ impl Filter {
             } else {
                 &mut self.flows
             };
-            flows.insert(Flow::of(&parsed).reversed());
+            if flows.is_empty() {
+                flows.reserve();
+            }
+            flows.insert(Flow::of(&parsed).reversed(), ());
         }
         Verdict::Pass
     }
@@ -138,7 +135,9 @@ impl Filter {
             (TCP, _) => {
                 !parsed.is_tcp_syn() || allows_port(rules, &parsed) || policy.is_peer_api(&parsed)
             }
-            (UDP | SCTP, _) => flows.touch(&Flow::of(&parsed)) || allows_port(rules, &parsed),
+            (UDP | SCTP, _) => {
+                flows.get(&Flow::of(&parsed)).is_some() || allows_port(rules, &parsed)
+            }
             _ => allows(rules, &parsed, Some(parsed.protocol), |to| {
                 to.first == 0 && to.last == u16::MAX
             }),
@@ -153,7 +152,7 @@ impl Filter {
 
 impl Policy {
     fn is_peer_api(&self, parsed: &Parsed<'_>) -> bool {
-        self.peer_api.at(parsed.dst) == Some(parsed.dst_port) && self.addrs.contains(&parsed.dst)
+        parsed.dst_port == PEERAPI_PORT && self.addrs.contains(&parsed.dst)
     }
 }
 
@@ -241,79 +240,6 @@ impl Flow {
     }
 }
 
-struct Slot {
-    flow: Flow,
-    newer: usize,
-    older: usize,
-}
-
-/// The flows used last, linked in a ring from `newest` to ever older ones and round again.
-#[derive(Default)]
-struct Flows {
-    index: HashMap<Flow, usize>,
-    slots: Vec<Slot>,
-    newest: usize,
-}
-
-impl Flows {
-    fn touch(&mut self, flow: &Flow) -> bool {
-        let Some(&at) = self.index.get(flow) else {
-            return false;
-        };
-        if at != self.newest {
-            let Slot { newer, older, .. } = self.slots[at];
-            self.slots[newer].older = older;
-            self.slots[older].newer = newer;
-            self.link(at);
-        }
-        true
-    }
-
-    fn insert(&mut self, flow: Flow) {
-        if self.touch(&flow) {
-            return;
-        }
-        if self.slots.is_empty() {
-            // Room for twice the entries lets the map rehash in place as flows come and go.
-            self.index.reserve(2 * FLOW_CAPACITY);
-            self.slots.reserve_exact(FLOW_CAPACITY);
-        }
-        let at = self.slots.len();
-        if at < FLOW_CAPACITY {
-            self.slots.push(Slot {
-                flow,
-                newer: at,
-                older: at,
-            });
-            self.index.insert(flow, at);
-            self.link(at);
-        } else {
-            // The oldest follows the newest round the ring, so taking its slot moves no link.
-            let oldest = self.slots[self.newest].newer;
-            self.index.remove(&self.slots[oldest].flow);
-            self.slots[oldest].flow = flow;
-            self.index.insert(flow, oldest);
-            self.newest = oldest;
-        }
-    }
-
-    fn link(&mut self, at: usize) {
-        let head = self.newest;
-        let tail = self.slots[head].newer;
-        self.slots[at].older = head;
-        self.slots[at].newer = tail;
-        self.slots[head].newer = at;
-        self.slots[tail].older = at;
-        self.newest = at;
-    }
-
-    fn clear(&mut self) {
-        self.index.clear();
-        self.slots.clear();
-        self.newest = 0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::packet::tests::{fragmented, ip, ported, tcp, udp};
@@ -354,7 +280,7 @@ mod tests {
 
     fn filter(rules: &[Rule]) -> Filter {
         let mut filter = Filter::new();
-        filter.install(&own(), rules, PeerApiPorts::default());
+        filter.install(&own(), rules);
         filter
     }
 
@@ -406,7 +332,7 @@ mod tests {
             local: vec![net("0.0.0.0/0")],
         };
         let mut filter = Filter::new();
-        filter.install(&own, &[open()], PeerApiPorts::default());
+        filter.install(&own, &[open()]);
         for (dst, passes) in [
             ("224.0.0.251:53", false),
             ("169.254.1.1:53", false),
@@ -487,20 +413,26 @@ mod tests {
     fn a_new_connection_to_the_peer_api_passes() {
         let mut own = own();
         own.local.push(net("100.100.0.7/32"));
-        let ports = PeerApiPorts {
-            v4: Some(40000),
-            v6: None,
-        };
         let mut filter = Filter::new();
-        filter.install(&own, &[], ports);
-        let syn = |dst| tcp("100.64.0.2:50000", dst, SYN);
+        filter.install(&own, &[]);
+        let syn = |dst: &str, port| tcp("100.64.0.2:50000", &format!("{dst}:{port}"), SYN);
         for jailed in [false, true] {
-            assert_eq!(filter.inbound(&syn("100.64.0.1:40000"), jailed), PASS);
+            assert_eq!(
+                filter.inbound(&syn("100.64.0.1", PEERAPI_PORT), jailed),
+                PASS
+            );
         }
-        assert!(dropped(filter.inbound(&syn("100.64.0.1:40001"), false)));
-        assert!(dropped(filter.inbound(&syn("100.100.0.7:40000"), false)));
-        let v6 = tcp("[fd7a::2]:50000", "[fd7a::1]:40000", SYN);
+        assert!(dropped(filter.inbound(&syn("100.64.0.1", 40000), false)));
+        assert!(dropped(
+            filter.inbound(&syn("100.100.0.7", PEERAPI_PORT), false)
+        ));
+        let v6 = tcp("[fd7a::2]:50000", &format!("[fd7a::1]:{PEERAPI_PORT}"), SYN);
+        assert_eq!(filter.inbound(&v6, false), PASS);
+        own.addrs.pop();
+        filter.install(&own, &[]);
         assert!(dropped(filter.inbound(&v6, false)));
+        let served = |addr: &str| filter.serves_peer_api(addr.parse().unwrap());
+        assert!(served("100.100.0.7") && !served("fd7a::1"));
     }
 
     #[test]
@@ -518,13 +450,13 @@ mod tests {
         let reply = udp("100.64.0.2:53", "100.64.0.1:5000");
         let mut filter = Filter::new();
         assert!(dropped(filter.inbound(&reply, false)));
-        filter.install(&own(), &[], PeerApiPorts::default());
+        filter.install(&own(), &[]);
         filter.outbound(&query, false);
-        filter.install(&own(), &[], PeerApiPorts::default());
+        filter.install(&own(), &[]);
         assert_eq!(filter.inbound(&reply, false), PASS);
         filter.clear();
         assert!(dropped(filter.inbound(&reply, false)));
-        filter.install(&own(), &[], PeerApiPorts::default());
+        filter.install(&own(), &[]);
         assert!(dropped(filter.inbound(&reply, false)));
     }
 

@@ -25,7 +25,7 @@ use concord_net::{LoopbackGuard, Sockets};
 use concord_platform::{HomeDir, Platform};
 use concord_proxy::BuildCtx;
 use concord_rules::geo::{Country, GeoError, GeoFile, GeoStore};
-use concord_rules::{CompileEnv, CompileError, RouteProgram, RuleSetStore};
+use concord_rules::{CompileEnv, CompileError, GeoFault, RouteProgram, RuleSetStore};
 use concord_tls::TrustStore;
 use concord_tun::Prefix;
 use concord_tunnel::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
@@ -82,30 +82,15 @@ struct DnsRules {
     rule_sets: Arc<RuleSetStore>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum GeoProblem {
-    Missing(GeoFile),
-    Invalid(GeoFile),
-}
-
-impl GeoProblem {
-    fn of(err: &GeoError) -> Option<GeoProblem> {
-        match err {
-            GeoError::Missing { file, .. } => Some(GeoProblem::Missing(*file)),
-            other => other.invalid_file().map(GeoProblem::Invalid),
+fn dns_geo_fault(err: &DnsError) -> Option<GeoFault> {
+    let mut source = std::error::Error::source(err);
+    while let Some(err) = source {
+        match err.downcast_ref::<GeoError>() {
+            Some(geo) => return GeoFault::from_geo(geo),
+            None => source = err.source(),
         }
     }
-
-    fn in_dns(err: &DnsError) -> Option<GeoProblem> {
-        let mut source = std::error::Error::source(err);
-        while let Some(err) = source {
-            if let Some(geo) = err.downcast_ref::<GeoError>() {
-                return GeoProblem::of(geo);
-            }
-            source = err.source();
-        }
-        None
-    }
+    None
 }
 
 struct SiteMatch(Arc<concord_rules::geo::SiteSlot>);
@@ -267,6 +252,8 @@ pub(crate) struct Applied {
     pub ntp: NtpConfig,
     pub tun: TunConfig,
     pub tun_inet4: Option<Prefix>,
+    /// Read once per config, as mihomo's `parseIPV6`: a change of the network does not move it.
+    pub host_ipv6: bool,
     pub dns_listen: String,
     pub dns_listen_mark: u32,
     pub store_fake_ip: bool,
@@ -415,9 +402,9 @@ async fn compile_program(
                 .map_err(ApplyError::Parse)?;
         match compiled {
             Ok(program) => return Ok(program),
-            Err(err) => match geo_problem(&err) {
-                Some(problem) if fetched.insert(problem) => {
-                    fetch_geo(resources, globals, problem).await?;
+            Err(err) => match GeoFault::of(&err) {
+                Some(fault) if fetched.insert(fault) => {
+                    fetch_geo(resources, globals, fault).await?;
                 }
                 _ => return Err(err.into()),
             },
@@ -425,27 +412,17 @@ async fn compile_program(
     }
 }
 
-fn geo_problem(err: &CompileError) -> Option<GeoProblem> {
-    err.missing_geo_file()
-        .map(GeoProblem::Missing)
-        .or_else(|| err.invalid_geo_file().map(GeoProblem::Invalid))
-}
-
 async fn fetch_geo(
     resources: &Resources,
     globals: &Globals,
-    problem: GeoProblem,
+    fault: GeoFault,
 ) -> Result<(), ApplyError> {
-    let urls = &globals.geo_urls;
-    let geo = resources.geo();
     let fetcher = resources
         .fetcher()
         .fetch_as_with_skip(&globals.identity, globals.skip_cert_verify);
-    match problem {
-        GeoProblem::Missing(file) => geo.fetch_missing(file, urls, &fetcher).await,
-        GeoProblem::Invalid(file) => geo.replace_invalid(file, urls, &fetcher).await,
-    }
-    .map_err(ApplyError::from)
+    let geo = resources.geo();
+    geo.repair(fault, &globals.geo_urls, &fetcher).await?;
+    Ok(())
 }
 
 fn rule_providers_of(
@@ -465,7 +442,8 @@ fn rule_providers_of(
             env.events.clone(),
             env.route.clone(),
         )?
-        .with_etag_support(profile.general.etag_support),
+        .with_etag_support(profile.general.etag_support)
+        .with_reclaimed_memory(env.host.resources.reclaims_memory),
     );
     crate::tun::redirect::RouteSets::of(&profile.tun, Some(&rule_providers))?;
     crate::tun::redirect::admit(&profile.tun, profile.general.routing_mark)?;
@@ -554,6 +532,7 @@ pub(crate) async fn build(
         inbounds,
         inbound_tls: None,
         tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
+        host_ipv6: crate::tun::host_has_ipv6(&concord_platform::interface_addrs()),
         dns_listen: if profile.dns.enable {
             profile.dns.listen.clone()
         } else {
@@ -666,9 +645,9 @@ async fn build_dns(
         let bound = Arc::new(move || endpoint.get());
         match Resolver::replacing(&profile.dns, &profile.hosts, deps, old, Some(bound)) {
             Ok(resolver) => break resolver,
-            Err(err) => match GeoProblem::in_dns(&err) {
-                Some(problem) if fetched.insert(problem) => {
-                    fetch_geo(resources, globals, problem).await?;
+            Err(err) => match dns_geo_fault(&err) {
+                Some(fault) if fetched.insert(fault) => {
+                    fetch_geo(resources, globals, fault).await?;
                 }
                 _ => return Err(err.into()),
             },

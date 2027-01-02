@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
-use concord_common::backoff::{Attempt, GEO_RETRY_CAP, retry_until_loaded};
+use concord_common::backoff::{GEO_RETRY_CAP, retry_until_loaded};
 use concord_common::budget::DEFAULT_GEO_LIMIT;
 use concord_common::resets::Resets;
 use concord_common::sync::lock;
@@ -12,6 +12,7 @@ use concord_common::{
 use concord_config::geox::GeoConfig;
 use concord_download::{FetchRequest, Fetcher, Spilled};
 use concord_platform::HomeDir;
+use concord_rules::GeoFault;
 use concord_rules::geo::{GeoFile, GeoOpener, GeoStore};
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -26,14 +27,18 @@ const GEO_TIMEOUT: Duration = Duration::from_secs(90);
 /// Rounds of fetching geo files and parsing again; each round can only add the files a rule-set needs.
 pub(super) const GEO_REPARSES: usize = 2;
 
-fn geo_request(file: GeoFile, urls: &GeoConfig) -> FetchRequest {
+fn geo_url(file: GeoFile, urls: &GeoConfig) -> String {
     let url = match file {
         GeoFile::Mmdb => &urls.mmdb_url,
         GeoFile::Asn => &urls.asn_url,
         GeoFile::GeoSite => &urls.geosite_url,
     };
+    url.clone()
+}
+
+fn geo_request(url: String) -> FetchRequest {
     FetchRequest {
-        url: url.clone(),
+        url,
         headers: Vec::new(),
         via_proxy: None,
         limit: DEFAULT_GEO_LIMIT,
@@ -66,6 +71,8 @@ type Outcome = Option<ResourcePhase>;
 /// resource back.
 pub(crate) struct Claim {
     file: GeoFile,
+    /// Takes the place of the configured link, for this update only.
+    pub url: Option<String>,
     outcome: watch::Sender<Outcome>,
 }
 
@@ -148,7 +155,11 @@ impl GeoUpdater {
         }
         let (outcome, ended) = watch::channel(None);
         *slot = Some(ended);
-        Some(Claim { file, outcome })
+        Some(Claim {
+            file,
+            url: None,
+            outcome,
+        })
     }
 
     /// Starts an update of `file`, or joins the one that holds it, and resolves with how that
@@ -205,6 +216,18 @@ impl GeoUpdater {
         })
     }
 
+    pub(crate) async fn repair(
+        &self,
+        fault: GeoFault,
+        urls: &GeoConfig,
+        fetcher: &dyn Fetcher,
+    ) -> Result<(), GeoUpdateError> {
+        match fault {
+            GeoFault::Missing(file) => self.fetch_missing(file, urls, fetcher).await,
+            GeoFault::Invalid(file) => self.replace_invalid(file, urls, fetcher).await,
+        }
+    }
+
     pub async fn fetch_missing(
         &self,
         file: GeoFile,
@@ -217,13 +240,12 @@ impl GeoUpdater {
 
     async fn download_geo(
         &self,
-        file: GeoFile,
-        urls: &GeoConfig,
+        url: String,
         what: String,
         fetcher: &dyn Fetcher,
     ) -> Result<(Arc<HomeDir>, Spilled), GeoUpdateError> {
         let home = self.home()?;
-        let request = geo_request(file, urls);
+        let request = geo_request(url);
         let spilled = download_spilled_ok(fetcher, request, &home, home.root())
             .await
             .map_err(|source| GeoUpdateError::Download { what, source })?;
@@ -248,7 +270,7 @@ impl GeoUpdater {
         let fetch = self.fetch(file, None);
         let before = self.stamp(file);
         match self
-            .download_geo(file, urls, file.to_string(), fetcher)
+            .download_geo(geo_url(file, urls), file.to_string(), fetcher)
             .await
         {
             Ok(_) if self.stamp(file) != before => finished(fetch, Ok(())),
@@ -343,16 +365,16 @@ impl GeoUpdater {
                 let urls = self.urls.load_full();
                 if let Err(err) = self.fetch_missing(file, &urls, fetcher).await {
                     tracing::warn!("[GEO] {err}");
-                    return Attempt::Retry;
+                    return false;
                 }
             }
-            Attempt::Loaded
+            true
         };
         let moved = || {
             let ticket = self.network.ticket();
             async move { ticket.reset().await }
         };
-        if matches!(load().await, Attempt::Retry) {
+        if !load().await {
             retry_until_loaded(GEO_RETRY_CAP, stop, moved, load).await;
         }
     }
@@ -387,17 +409,18 @@ impl GeoUpdater {
     /// claim with it, so neither ends while the file may still change.
     async fn update(
         self: &Arc<Self>,
-        claim: Claim,
+        mut claim: Claim,
         fetcher: &dyn Fetcher,
         stop: &CancellationToken,
     ) {
         let file = claim.file;
         let kind = file.kind();
+        let url = claim.url.take();
+        let url = url.unwrap_or_else(|| geo_url(file, &self.urls.load()));
         let fetch = self.fetch(file, Some(claim));
-        let urls = self.urls.load_full();
         let what = format!("{} database file", file.label());
         let downloaded = stop
-            .run_until_cancelled(self.download_geo(file, &urls, what, fetcher))
+            .run_until_cancelled(self.download_geo(url, what, fetcher))
             .await
             .unwrap_or(Err(GeoUpdateError::Superseded));
         match downloaded {
@@ -675,7 +698,9 @@ mod tests {
     ) -> Result<Refresh, GeoUpdateError> {
         let urls = geo.urls.load_full();
         let what = format!("{} database file", file.label());
-        let (home, spilled) = geo.download_geo(file, &urls, what, fetcher).await?;
+        let (home, spilled) = geo
+            .download_geo(geo_url(file, &urls), what, fetcher)
+            .await?;
         let geo = geo.clone();
         tokio::task::spawn_blocking(move || geo.refresh(file, home, spilled)).await?
     }

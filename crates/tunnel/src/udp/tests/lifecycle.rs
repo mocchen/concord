@@ -11,8 +11,7 @@ use concord_common::{
 };
 use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_group::{
-    BuildFailure, Built, Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved,
-    SelectionStore,
+    Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved, SelectionStore,
 };
 use concord_platform::{HomeDir, NativePlatform, Platform};
 use concord_rules::geo::GeoStore;
@@ -245,6 +244,7 @@ async fn own_udp(dst: Address, restrict: bool, retry: bool) {
         mesh_use: crate::flow::MeshUse::Allowed,
         live: LiveOptions::default(),
         lookup: None,
+        carries: None,
     };
     let session = crate::inner::associate_inner(&inner, &runtime, own)
         .await
@@ -562,6 +562,7 @@ async fn the_cores_own_metered_tcp_through_direct_is_recorded_as_the_node_it_is_
         mesh_use: crate::flow::MeshUse::Allowed,
         live: LiveOptions::default(),
         lookup: None,
+        carries: None,
     };
     let stream = crate::inner::dial_inner(&inner, &runtime, own)
         .await
@@ -627,6 +628,7 @@ async fn the_cores_own_metered_udp_through_direct_is_recorded_as_the_node_it_is_
         mesh_use: crate::flow::MeshUse::Allowed,
         live: LiveOptions::default(),
         lookup: None,
+        carries: None,
     };
     let session = crate::inner::associate_inner(&inner, &runtime, own)
         .await
@@ -1053,7 +1055,7 @@ impl NodeFactory for StaticFactory {
     fn build_def(
         &self,
         def: &concord_config::proxy::ProxyDef,
-    ) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
         let node = GateOutbound::node(&def.name, false);
         Ok(match def.name.strip_prefix("carried:") {
             Some(by) => Arc::new(Carried {
@@ -1071,13 +1073,11 @@ impl NodeFactory for StaticFactory {
         &self,
         _map: &serde_json::Map<String, serde_json::Value>,
         _parsed: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
-    ) -> Result<Built, String> {
-        Ok(Built::Node(
-            match _map.get("name").and_then(|n| n.as_str()) {
-                Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
-                _ => self.0.clone(),
-            },
-        ))
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
+        Ok(match _map.get("name").and_then(|n| n.as_str()) {
+            Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
+            _ => self.0.clone(),
+        })
     }
 }
 
@@ -3098,8 +3098,7 @@ async fn cancelled_receive_loop_and_write_back_emit_zero_packets_when_both_ready
         let record = &wb_sess.registration.tracked().record;
         record.close();
         let cancel = record.cancel.clone();
-        let pkt = PacketBuf::from_slice(b"hi");
-        assert!(!super::recv::write_back(&wb_sess, &cancel, &pkt, &target()).await);
+        assert!(!super::recv::write_back(&wb_sess, &cancel, b"hi", &target()).await);
         assert_eq!(
             wb_client.written.load(Ordering::SeqCst),
             0,
@@ -3968,9 +3967,7 @@ async fn a_writer_error_after_management_close_keeps_the_core_reason() {
     let session = session_with(&inner, Arc::new(Wire::default()), reply.clone());
     let record = &session.registration.tracked().record;
     *lock(&reply.0) = Some((table, record.seq));
-    assert!(
-        !super::recv::write_back(&session, &record.cancel, &PacketBuf::take(), &target()).await
-    );
+    assert!(!super::recv::write_back(&session, &record.cancel, b"", &target()).await);
     assert!(record.cancel.is_cancelled());
     assert_eq!(record.settle_end().reason, EndReason::Core);
 }
@@ -4413,6 +4410,7 @@ fn own_through<'a>(
         mesh_use: crate::flow::MeshUse::Allowed,
         live: LiveOptions::default(),
         lookup: None,
+        carries: None,
     }
 }
 

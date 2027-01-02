@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,9 +93,18 @@ struct Link {
     noted: bool,
 }
 
+/// Since the relay was last connected.
+#[derive(Default)]
+struct Losses {
+    count: u32,
+    /// Whether a packet cut the last wait short.
+    hurried: bool,
+}
+
 impl Relay {
     async fn keep_up(&mut self) {
-        let mut failures = 0u32;
+        let mut losses = Losses::default();
+        let mut first: Option<Outbound> = None;
         loop {
             // Packets wait out one attempt and no more: by the next, what they carry has been
             // sent again, and a late handshake or probe only misleads.
@@ -120,7 +130,12 @@ impl Relay {
                 }
             };
             let ended = match opened.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
-                Ok(link) => self.serve(link, waiting, &mut failures).await,
+                Ok(link) => {
+                    if let Some(first) = first.take() {
+                        waiting.push_front(first);
+                    }
+                    self.serve(link, waiting, &mut losses).await
+                }
                 Err(err) => Err(err),
             };
             let Err(err) = ended else { return };
@@ -128,10 +143,13 @@ impl Relay {
             // Nobody left to tell is how `run` ends.
             let lost = (self.region.clone(), RelayEvent::Lost(self.id));
             let _ = self.incoming.send(lost).await;
-            failures = failures.saturating_add(1);
-            if !self.pause(backoff(failures)).await {
+            losses.count = losses.count.saturating_add(1);
+            let early = !losses.hurried;
+            let ControlFlow::Continue(next) = self.pause(backoff(losses.count), early).await else {
                 return;
-            }
+            };
+            losses.hurried = next.is_some();
+            first = next;
         }
     }
 
@@ -140,7 +158,7 @@ impl Relay {
         &mut self,
         link: Link,
         waiting: VecDeque<Outbound>,
-        failures: &mut u32,
+        losses: &mut Losses,
     ) -> io::Result<()> {
         let Link {
             reader,
@@ -180,20 +198,23 @@ impl Relay {
             }
         };
         if connected {
-            *failures = 0;
+            *losses = Losses::default();
         }
         ended
     }
 
-    /// Drops what is sent meanwhile; `false` once `outgoing` is closed.
-    async fn pause(&mut self, wait: Duration) -> bool {
+    /// Ends with the first packet sent meanwhile if `early`, else drops them all: a dead relay is
+    /// not to be dialed for each. Breaks once `outgoing` is closed.
+    async fn pause(&mut self, wait: Duration, early: bool) -> ControlFlow<(), Option<Outbound>> {
         let over = sleep(wait);
         tokio::pin!(over);
         loop {
             tokio::select! {
-                () = &mut over => return true,
-                next = self.outgoing.recv() => if next.is_none() {
-                    return false;
+                () = &mut over => return ControlFlow::Continue(None),
+                next = self.outgoing.recv() => match next {
+                    None => return ControlFlow::Break(()),
+                    Some(_) if early => return ControlFlow::Continue(next),
+                    Some(_) => {}
                 },
             }
         }
@@ -205,26 +226,22 @@ fn backoff(failures: u32) -> Duration {
     step.min(BACKOFF_CAP).mul_f64(rand::random_range(0.5..1.5))
 }
 
-/// TLS to the first node of `region` that takes a connection, that node's index and port, and
-/// whether it is over IPv6.
+/// TLS to the first node of `region` that takes a connection, that node's index, and whether it
+/// is over IPv6.
 async fn reach(
     env: &dyn Env,
     region: &Region,
     prefer_v6: bool,
-) -> io::Result<(BoxStream, usize, u16, bool)> {
+) -> io::Result<(BoxStream, usize, bool)> {
     let mut failed = None;
     for (index, node) in region.nodes.iter().enumerate() {
         if node.stun_only {
             continue;
         }
-        let port = match node.port {
-            0 => HTTPS_PORT,
-            port => port,
-        };
-        let dialed = timeout(DIAL_TIMEOUT, dial(env, node, port, prefer_v6)).await;
+        let dialed = timeout(DIAL_TIMEOUT, dial(env, node, prefer_v6)).await;
         match dialed.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
             Ok((stream, v6)) => {
-                return Ok((secure(env.trust(), stream, node).await?, index, port, v6));
+                return Ok((secure(env.trust(), stream, node).await?, index, v6));
             }
             Err(err) => {
                 failed.get_or_insert(err);
@@ -235,29 +252,31 @@ async fn reach(
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the region has no relay node")))
 }
 
-fn host_of(region: &Region, index: usize, port: u16) -> String {
+fn host_of(region: &Region, index: usize) -> String {
     let node = region.nodes.get(index);
-    node.map_or_else(String::new, |node| authority(&node.host, port, HTTPS_PORT))
+    node.map_or_else(String::new, |node| {
+        authority(&node.host, node.port, HTTPS_PORT)
+    })
 }
 
 /// The relay protocol's stream to a node of `region`.
 async fn connect(env: &dyn Env, region: &Region, prefer_v6: bool) -> io::Result<BoxStream> {
-    let (stream, index, port, _) = reach(env, region, prefer_v6).await?;
+    let (stream, index, _) = reach(env, region, prefer_v6).await?;
     // For the server's statistics: the node this one would rather have had.
     let ideal = region.nodes.first().filter(|_| index > 0);
     let ideal = ideal.map(|first| first.name.as_str());
-    upgrade(stream, &host_of(region, index, port), ideal).await
+    upgrade(stream, &host_of(region, index), ideal).await
 }
 
 /// How long one small request takes on a connection already open, and whether that is over IPv6.
 pub(super) async fn measure(env: &dyn Env, region: &Region) -> io::Result<(Duration, bool)> {
     let measured = async {
-        let (stream, index, port, v6) = reach(env, region, false).await?;
+        let (stream, index, v6) = reach(env, region, false).await?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
         let request = Request::get("/derp/latency-check")
-            .header(HOST, host_of(region, index, port))
+            .header(HOST, host_of(region, index))
             .body(Empty::<Bytes>::new())
             .map_err(io::Error::other)?;
         let started = Instant::now();
@@ -302,12 +321,8 @@ fn targets(node: &RelayNode, by_proxy: bool) -> Vec<(String, IpVersion)> {
     targets
 }
 
-async fn dial(
-    env: &dyn Env,
-    node: &RelayNode,
-    port: u16,
-    prefer_v6: bool,
-) -> io::Result<(BoxStream, bool)> {
+async fn dial(env: &dyn Env, node: &RelayNode, prefer_v6: bool) -> io::Result<(BoxStream, bool)> {
+    let port = node.port;
     let targets = targets(node, env.by_proxy());
     let ((first, v4), (second, v6)) = match targets.as_slice() {
         [] => {
@@ -345,7 +360,10 @@ async fn secure(
     stream: BoxStream,
     node: &RelayNode,
 ) -> io::Result<BoxStream> {
-    let mut options = TlsOptions::default();
+    let mut options = TlsOptions {
+        skip_cert_verify: node.insecure,
+        ..TlsOptions::default()
+    };
     if let Some(pin) = node.cert_name.strip_prefix("sha256-raw:") {
         // An empty pin would leave the connector nothing to compare.
         if pin.is_empty() {
@@ -355,6 +373,9 @@ async fn secure(
             ));
         }
         options.fingerprint = Some(pin.to_owned());
+    } else if node.cert_name.is_empty() {
+        // Go has no name to check where it sent none.
+        options.any_cert_name = node.host.parse::<IpAddr>().is_ok();
     } else if node.cert_name != node.host {
         options.name_cert_verify = Some(node.cert_name.clone());
     }
@@ -574,6 +595,8 @@ mod tests {
     use super::*;
     use crate::testing::{FakeRelay, TestEnv};
 
+    mod certs;
+
     const REGION: RegionId = 7;
 
     struct Client {
@@ -638,6 +661,7 @@ mod tests {
             stun_port: None,
             stun_only: false,
             port,
+            insecure: false,
         }
     }
 
@@ -797,6 +821,75 @@ mod tests {
         assert_eq!(fake.counters().handshakes, 0);
     }
 
+    async fn long_lost(fake: &FakeRelay) -> (Client, Arc<TestEnv>) {
+        let env = Arc::new(TestEnv::new());
+        env.refuse("127.0.0.1");
+        env.refuse("localhost");
+        let mut client = Client::start(env.clone(), region(fake), true);
+        tokio::time::pause();
+        for _ in 0..25 {
+            assert!(matches!(client.next().await, RelayEvent::Lost(REGION)));
+        }
+        tokio::time::resume();
+        (client, env)
+    }
+
+    async fn send_for_an_answer(client: &Client) -> NodePublicKey {
+        let nobody = NodeKeyPair::random().public;
+        let disco = PacketMut::from(b"TS\xf0\x9f\x92\xac rest");
+        client.send(nobody, disco).await;
+        nobody
+    }
+
+    async fn answered(client: &mut Client, asked: NodePublicKey) {
+        let answer = async {
+            client.connected().await;
+            let gone = client.next().await;
+            assert!(matches!(gone, RelayEvent::PeerGone { peer, .. } if peer == asked));
+        };
+        timeout(BACKOFF_CAP / 2, answer).await.expect("an answer");
+    }
+
+    #[tokio::test]
+    async fn a_packet_that_ends_a_wait_is_sent_however_many_follow() {
+        let fake = FakeRelay::start().await;
+        let (mut client, env) = long_lost(&fake).await;
+        env.unblock("127.0.0.1");
+        let asked = send_for_an_answer(&client).await;
+        for _ in 0..MAX_WAITING {
+            let other = NodeKeyPair::random().public;
+            client.send(other, PacketMut::from(&[1])).await;
+        }
+        answered(&mut client, asked).await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_lets_the_next_wait_be_cut_short_again() {
+        let fake = FakeRelay::start().await;
+        let (mut client, env) = long_lost(&fake).await;
+        env.unblock("127.0.0.1");
+        for _ in 0..2 {
+            let asked = send_for_an_answer(&client).await;
+            answered(&mut client, asked).await;
+            fake.drop_connections();
+            assert!(matches!(client.next().await, RelayEvent::Lost(REGION)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_relay_is_not_dialed_for_each_packet() {
+        let fake = FakeRelay::start().await;
+        let (mut client, env) = long_lost(&fake).await;
+        send_for_an_answer(&client).await;
+        assert!(matches!(client.next().await, RelayEvent::Lost(REGION)));
+        let dialed = env.dialed().len();
+        for _ in 0..3 {
+            send_for_an_answer(&client).await;
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(env.dialed().len(), dialed);
+    }
+
     #[tokio::test]
     async fn closing_the_queue_ends_the_task_connected_or_not() {
         let fake = FakeRelay::start().await;
@@ -880,13 +973,13 @@ mod tests {
         let mut node = node(port, String::new());
         node.host = "dual.test".into();
         node.v4 = None;
-        let dialed = timeout(DIAL_TIMEOUT, dial(&env, &node, port, false)).await;
+        let dialed = timeout(DIAL_TIMEOUT, dial(&env, &node, false)).await;
         assert!(dialed.unwrap().unwrap().1, "not over IPv6");
 
         // IPv6 has its turn alone where it is known to work.
         let hosts = |env: &TestEnv| env.dialed().len();
         let before = hosts(&env);
-        assert!(dial(&env, &node, port, true).await.is_ok());
+        assert!(dial(&env, &node, true).await.is_ok());
         assert_eq!(hosts(&env), before + 1);
     }
 

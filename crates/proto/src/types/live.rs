@@ -80,6 +80,12 @@ dto! {
         /// only opens and closes, each close still with its final totals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub counters: Option<bool>,
+        /// Send no connection whole, for a client that has them from another
+        /// watch: `counters` then also has the totals of the snapshot's
+        /// connections and of each newly opened one, and the deltas have only
+        /// `counters` and `closed`. Overrides `counters`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub counters_only: bool,
         /// List only this many in the snapshot, the newest. Absent lists every one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub limit: Option<u32>,
@@ -138,8 +144,8 @@ dto! {
         pub special_proxy: Option<String>,
         #[serde(default)]
         pub mitm: bool,
-        #[serde(default)]
-        pub mitm_refused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub decryption: Option<ConnectionDecryption>,
         /// The exit first.
         pub chains: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -201,6 +207,13 @@ dto! {
         pub decrypted: Option<u32>,
     }
 
+    pub struct ConnectionDecryption {
+        pub outcome: DecryptionOutcome,
+        /// One of the codes in `docs/usage.md`; more may be added.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<String>,
+    }
+
     pub struct ConnectionFailure {
         pub kind: ConnectionFailureKind,
         /// The error as the core logs it.
@@ -209,6 +222,9 @@ dto! {
 
     pub struct ConnectionSnapshot {
         pub connections: Vec<ConnectionInfo>,
+        /// In place of `connections` when the subscription asked for `countersOnly`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub counters: Vec<ConnectionCounter>,
         /// How many older open connections the `limit` left out. The deltas never have them in
         /// `opened`, only in `counters` and `closed`, by an id the client was not given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,11 +246,14 @@ dto! {
         /// The error's text for `timeout`, `reset` and `error`, for display only.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub no_request: bool,
     }
 
     /// An `opened` entry that a client already has is a repeat and replaces it.
     /// A connection that opened and closed between two batches is in both lists,
-    /// so apply `opened` first, then `counters` and `ended`, then `closed`.
+    /// so apply `opened` first, then `counters` and `ended`, then `closed`. With `countersOnly`
+    /// it is in `counters` and `closed` alone.
     pub struct ConnectionDelta {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub opened: Vec<ConnectionInfo>,
@@ -243,10 +262,12 @@ dto! {
         /// Totals since each connection opened. Every id in `closed` has an
         /// entry here with its final totals, whether or not the subscription
         /// asked for `counters`; the others are only sent when it did, for the
-        /// connections whose traffic moved.
+        /// connections whose traffic moved and, with `countersOnly`, for each
+        /// newly opened one.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub counters: Vec<ConnectionCounter>,
-        /// Every id in `closed` has an entry here with why it ended.
+        /// Every id in `closed` has an entry here with why it ended, unless the
+        /// subscription asked for `countersOnly`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub ended: Vec<ConnectionEnd>,
     }
@@ -305,6 +326,9 @@ dto! {
         pub rcode: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub error: String,
+        /// Whether `error` is that no answer came in time.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub timed_out: bool,
         pub delay: i64,
         pub time: i64,
     }
@@ -345,12 +369,16 @@ dto! {
     pub struct DnsRecord {
         pub name: String,
         pub rtype: u16,
+        /// `rtype` as `dns.watch` names it, such as `AAAA`; `TYPE<n>` where it has no name.
+        pub type_name: String,
         pub ttl: u32,
         pub data: String,
     }
 
     pub struct DnsQueryResult {
         pub rcode: u16,
+        /// `rcode` as `dns.watch` names it, such as `NXDOMAIN`; `RCODE<n>` where it has no name.
+        pub rcode_name: String,
         pub questions: Vec<DnsQuestion>,
         pub truncated: bool,
         pub recursion_desired: bool,
@@ -407,6 +435,10 @@ dto! {
         pub address: Vec<String>,
         #[serde(default)]
         pub dns: Vec<String>,
+        /// An inherited device takes IPv6 only for it to be refused at once, so that no app goes
+        /// around the device over it. The core's own IPv6 connections are not affected.
+        #[serde(default)]
+        pub refuse_ipv6: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub congestion_controller: Option<String>,
     }
@@ -443,6 +475,14 @@ pub enum ConnectionFailureKind {
     Dns,
     Handshake,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DecryptionOutcome {
+    Decrypted,
+    Relayed,
+    Failed,
 }
 
 /// Why a connection ended. `local`, `remote`: that side finished first. `finished`: both
@@ -586,15 +626,4 @@ pub enum CoreEvent {
         origin: ChangeOrigin,
         change: StateChangeKind,
     },
-}
-
-/// A result for each proxy tested, then `Done`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DelayRunEvent {
-    Result {
-        name: String,
-        url: String,
-        value: i32,
-    },
-    Done,
 }

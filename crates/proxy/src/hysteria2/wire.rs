@@ -1,6 +1,7 @@
 use std::io;
 
 use bytes::Bytes;
+use concord_common::Address;
 use concord_common::varint::get_varint;
 use concord_quic::Fragment;
 use rand::RngExt;
@@ -13,7 +14,6 @@ pub(crate) const FRAME_TCP_REQUEST: u64 = 0x401;
 pub(crate) const MAX_MESSAGE: u64 = 2048;
 pub(crate) const MAX_PADDING: u64 = 4096;
 pub(crate) const MAX_UDP: usize = 4096;
-pub(crate) const MAX_RESPONSE_HEAD: usize = 1 + 8 + MAX_MESSAGE as usize + 8 + MAX_PADDING as usize;
 
 const PADDING_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -186,7 +186,7 @@ pub(crate) struct UdpMessage {
     pub(crate) packet: u16,
     pub(crate) fragment: u8,
     pub(crate) fragments: u8,
-    pub(crate) addr: String,
+    pub(crate) addr: Option<Address>,
     pub(crate) data: Bytes,
 }
 
@@ -218,18 +218,18 @@ pub(crate) fn parse_udp(datagram: &Bytes) -> io::Result<UdpMessage> {
         packet,
         fragment,
         fragments,
-        addr: String::from_utf8_lossy(addr).into_owned(),
+        addr: Address::parse(&String::from_utf8_lossy(addr)),
         data: datagram.slice(end..),
     })
 }
 
 impl UdpMessage {
-    pub(crate) fn into_fragment(self) -> Fragment<String> {
+    pub(crate) fn into_fragment(self) -> Fragment {
         Fragment {
             packet: self.packet,
             index: self.fragment,
             total: self.fragments,
-            addr: Some(self.addr),
+            addr: self.addr,
             data: self.data,
         }
     }
@@ -361,7 +361,7 @@ mod tests {
             ),
             (7, 9, 1, 3)
         );
-        assert_eq!(parsed.addr, "1.1.1.1:53");
+        assert_eq!(parsed.addr, Some(Address::new("1.1.1.1", 53)));
         assert_eq!(&parsed.data[..], b"data");
     }
 

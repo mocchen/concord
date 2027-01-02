@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::conn::ConnRecord;
+use crate::decryption::{Decryption, Undecrypted};
 use crate::serve::ServeFuture;
 use crate::{
-    Address, BoxStream, ConnStep, ConnTiming, CoreError, FlowMeta, Host, HttpFacts, InboundKind,
+    Address, BoxStream, ConnStep, ConnTiming, CoreError, FlowMeta, FlowProtocol, Host, HttpFacts,
+    InboundKind,
 };
 use async_trait::async_trait;
 
@@ -62,15 +64,36 @@ impl FlowName {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ModuleName {
+    #[default]
+    Unread,
+    Wanted,
+    Missing,
+    Read(Host),
+}
+
+impl ModuleName {
+    pub fn host(&self) -> Option<&Host> {
+        match self {
+            ModuleName::Read(host) => Some(host),
+            ModuleName::Unread | ModuleName::Wanted | ModuleName::Missing => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InterceptFlow {
     pub meta: FlowMeta,
     pub name: FlowName,
+    pub module_name: ModuleName,
     pub dst_ip: Option<IpAddr>,
     pub port: u16,
     /// The client flow's timing, which the connections dialed for it take as their own.
     pub timing: ConnTiming,
     pub dns_queries: Vec<u64>,
+    /// What goes over it, once known.
+    pub carries: Option<FlowProtocol>,
 }
 
 impl InterceptFlow {
@@ -84,10 +107,12 @@ impl InterceptFlow {
         InterceptFlow {
             meta,
             name,
+            module_name: ModuleName::default(),
             dst_ip,
             port,
             timing,
             dns_queries: Vec::new(),
+            carries: None,
         }
     }
 
@@ -122,12 +147,24 @@ pub enum Offer {
     Declined {
         stream: BoxStream,
         head: bytes::Bytes,
+        /// `None` for a connection it does not cover.
+        why: Option<Undecrypted>,
     },
+    /// The client has said nothing yet. Offer it again with what it says first, unless its
+    /// server speaks before it.
+    Silent { stream: BoxStream },
 }
 
 #[async_trait]
 pub trait ConnInterceptor: Send + Sync {
+    /// Never answers [`Offer::Silent`] when `head` is not empty.
     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer;
+
+    /// A flow reported [`Offer::Silent`] is relayed, since its server spoke before its client.
+    /// Answers as [`Offer::Declined`]'s `why` does.
+    fn server_spoke_first(&self, _flow: &InterceptFlow) -> Option<Undecrypted> {
+        None
+    }
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool;
 
@@ -137,24 +174,20 @@ pub trait ConnInterceptor: Send + Sync {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnMark {
-    Plain,
-    Decrypted,
-    Refused,
-}
-
-/// Dropped without a release, it lists as `ConnMark::Plain`.
+/// Dropped without a release, it lists as `None` does.
 pub trait HeldConn: Send + Sync {
     fn conn(&self) -> &Arc<ConnTag>;
-    /// `ConnMark::Decrypted` also marks `ConnStep::Decrypted`.
-    fn release(&self, mark: ConnMark);
+    /// `Decryption::Decrypted` also marks `ConnStep::Decrypted`.
+    fn release(&self, decryption: Option<Decryption>);
+    /// Its client left without a request; called before the connection is dropped.
+    fn no_request(&self);
     fn mark(&self, step: ConnStep);
 }
 
 pub struct UpstreamRequest {
     pub flow: InterceptFlow,
-    /// Keep the connection out of the table until `Upstream::held` is released.
+    /// Keep the connection out of the table until `Upstream::held` is released. One the rules
+    /// reject whatever its requests are is logged and listed as closed by the routing itself.
     pub hold: bool,
     /// Another try of a connection for the same client: the groups are not told of its failed dial.
     pub retry: bool,
@@ -189,7 +222,7 @@ pub struct Route {
     /// The outbounds the connection leaves through, exit first. Requests with equal
     /// chains may share a connection.
     pub chain: Arc<[Arc<str>]>,
-    pub rule: Option<RuleLabel>,
+    pub rule: Option<MatchedRule>,
     /// A rule ahead of the deciding one was left undecided for want of the request, so
     /// routing again with it may end elsewhere.
     pub http_pending: bool,
@@ -200,7 +233,7 @@ impl Route {
     /// Constructs a decided route from an exclusive [`RouteDecision`].
     pub fn new(
         chain: Arc<[Arc<str>]>,
-        rule: Option<RuleLabel>,
+        rule: Option<MatchedRule>,
         http_pending: bool,
         decision: RouteDecision,
     ) -> Route {
@@ -270,8 +303,8 @@ impl ConnTag {
 }
 
 #[derive(Clone, Debug)]
-pub struct RuleLabel {
-    pub name: Arc<str>,
+pub struct MatchedRule {
+    pub type_name: Arc<str>,
     pub payload: Arc<str>,
     /// Its position in the main rule list, as `ConnRecord::rule_index`.
     pub index: Option<u32>,
@@ -280,7 +313,7 @@ pub struct RuleLabel {
 #[derive(Debug)]
 pub struct DialFailure {
     pub chain: Vec<Arc<str>>,
-    pub rule: Option<RuleLabel>,
+    pub rule: Option<MatchedRule>,
     pub error: io::Error,
     /// The failed connection, for [`UpstreamDialer::list_failed`]; only of a dial with
     /// [`UpstreamRequest::hold`].
@@ -318,7 +351,7 @@ pub trait UpstreamDialer: Send + Sync {
         &self,
         flow: &InterceptFlow,
         chain: &[Arc<str>],
-        rule: Option<&RuleLabel>,
+        rule: Option<&MatchedRule>,
     ) -> Option<Arc<ConnTag>>;
 
     /// Lists the connection of a [`DialFailure`] whose client is closed for it.
@@ -353,10 +386,12 @@ mod tests {
                     dscp: 0,
                 },
                 name: FlowName::Given("example.test".into()),
+                module_name: ModuleName::default(),
                 dst_ip: None,
                 port: 443,
                 timing: ConnTiming::default(),
                 dns_queries: Vec::new(),
+                carries: None,
             },
             hold: false,
             retry: false,

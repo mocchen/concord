@@ -120,26 +120,21 @@ async fn a_hosts_memory_budget_stands_over_the_profiles_and_under_the_hosts_opti
     let applied = state.applied.as_ref().unwrap();
     let started = engine
         .memory
-        .wanted(true, &engine.env.options.current.load(), &applied.general)
-        .unwrap();
+        .wanted(&engine.env.options.current.load(), &applied.general);
     assert!(started.enabled);
     assert_eq!(
         (started.memory_limit, started.safety_margin),
-        (50 << 20, 6 << 20)
+        (50 << 20, 4 << 20)
     );
-    let patched = engine
-        .memory
-        .wanted(
-            true,
-            &CoreOptions {
-                memory_limit: Some(30 << 20),
-                ..Default::default()
-            },
-            &applied.general,
-        )
-        .unwrap();
+    let patched = engine.memory.wanted(
+        &CoreOptions {
+            memory_limit: Some(30 << 20),
+            ..Default::default()
+        },
+        &applied.general,
+    );
     assert_eq!(patched.memory_limit, 30 << 20);
-    assert_eq!(patched.safety_margin, 6 << 20);
+    assert_eq!(patched.safety_margin, 4 << 20);
     drop(state);
     engine.shutdown().await;
 }
@@ -160,7 +155,7 @@ async fn every_host_runs_an_enabled_section_and_says_so() {
         assert!(engine.capabilities().features.mitm);
         let mitm = engine.mitm.current_mitm().unwrap();
         let budgets = mitm.memory_usage(true).unwrap().budgets.unwrap();
-        let held = (budgets.body_bytes.1, budgets.quick_js_slots.1) == (2 << 20, 1);
+        let held = (budgets.body_bytes.1, budgets.quick_js_slots.1) == (i64::MAX as u64, 1);
         assert_eq!(held, lowered == 1, "{budgets:?}");
         assert_eq!(engine.load_context().mitm, own.mitm);
         let section = serde_json::json!({"limits": {"max-body-size": 8 << 20}});
@@ -334,7 +329,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
         })
         .await
         .unwrap();
-    engine.geo_update("ASN").unwrap();
+    engine.geo_update("ASN", None).await.unwrap();
     let (mut download, _) = tokio::time::timeout(Duration::from_secs(10), server.accept())
         .await
         .unwrap()
@@ -350,7 +345,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
         "the update was still running when shutdown returned"
     );
     engine.init_async(home_dir, 0).await.unwrap();
-    assert!(engine.geo_update("ASN").is_ok());
+    assert!(engine.geo_update("ASN", None).await.is_ok());
     engine.shutdown().await;
 }
 
@@ -962,7 +957,7 @@ fn fake_ip_resolver(engine: &Engine, ipv6: bool) -> Arc<concord_dns::Resolver> {
 
 fn allocate_in_each_pool(dns: &concord_dns::Resolver, host: &str) -> Vec<std::net::IpAddr> {
     let pools = dns.fake_ip_pools();
-    pools.map(|(_, pool)| pool.lookup(host).unwrap()).collect()
+    pools.map(|(_, pool)| pool.lookup(host)).collect()
 }
 
 fn look_back_in_each_pool(
@@ -1801,7 +1796,7 @@ rules:
 
 fn fake_ip_of(runtime: &concord_tunnel::Runtime, host: &str) -> std::net::IpAddr {
     let (_, pool) = runtime.dns.fake_ip_pools().next().unwrap();
-    pool.lookup(host).unwrap()
+    pool.lookup(host)
 }
 
 fn fake_host_of(runtime: &concord_tunnel::Runtime, ip: std::net::IpAddr) -> Option<String> {
@@ -1904,6 +1899,14 @@ impl Platform for Router {
 
     fn set_gateway(&self, gateway: Option<std::net::Ipv4Addr>) {
         *lock(&self.router) = gateway;
+    }
+
+    fn is_local_ip(&self, ip: std::net::IpAddr) -> bool {
+        self.native.is_local_ip(ip)
+    }
+
+    fn local_prefixes(&self) -> Vec<(std::net::IpAddr, u8)> {
+        self.native.local_prefixes()
     }
 }
 
@@ -2206,7 +2209,7 @@ rules:
     };
     let pool = |runtime: &concord_tunnel::Runtime, family: usize, host: Option<&str>| {
         let (_, pool) = runtime.dns.fake_ip_pools().nth(family).unwrap();
-        host.map(|host| pool.lookup(host).unwrap())
+        host.map(|host| pool.lookup(host))
     };
     let (engine, _, home) = running(&config(true)).await;
     let both = engine.runtime().unwrap();
@@ -2214,7 +2217,7 @@ rules:
     let six = pool(&both, 1, Some("six.example")).unwrap();
     let (_, six_pool) = both.dns.fake_ip_pools().nth(1).unwrap();
     for n in 0..60_000 {
-        six_pool.lookup(&format!("filler{n}.example")).unwrap();
+        six_pool.lookup(&format!("filler{n}.example"));
     }
     reapply(&engine, home.path(), &config(false)).await;
     assert!(home.path().join("fake-ip6.cache").exists());
@@ -2395,9 +2398,10 @@ async fn a_query_the_replaced_dns_takes_has_its_address_in_the_last_snapshot() {
         let before = engine.runtime().unwrap();
         let (file, pool) = before.dns.fake_ip_pools().nth(usize::from(ipv6)).unwrap();
         for n in 0..60_000 {
-            pool.lookup(&format!("filler{n}.example.com")).unwrap();
+            pool.lookup(&format!("filler{n}.example.com"));
         }
-        let network = pool.network();
+        let range = ["198.18.0.1/16", "fdfe:dcba:9876::1/64"][usize::from(ipv6)];
+        let network = concord_config::net::IpCidr::parse(range).unwrap();
         let settled = fake_ip_once(port, "settled.example.com", ipv6).await;
         let done = Arc::new(AtomicBool::new(false));
         let asking = tokio::spawn(fake_ips_until(port, done.clone(), ipv6));
@@ -2587,7 +2591,8 @@ async fn a_selection_change_of_a_config_taken_over_is_not_reported_after_the_one
     let report = |outbounds: &Arc<concord_group::Outbounds>| {
         let store = Arc::new(SelectionStore::new());
         store.set("G", "REJECT");
-        store.revoke(&Arc::from("G"));
+        let pick = store.get("G").unwrap();
+        assert!(store.revoke(&Arc::from("G"), &pick));
         let stop = CancellationToken::new();
         let task = tokio::spawn(super::proxies::report_selection_changes(
             store,
@@ -2642,7 +2647,7 @@ async fn a_listener_takes_the_new_config_before_the_old_saver_has_written() {
     let runtime = engine.runtime().unwrap();
     let (_, pool) = runtime.dns.fake_ip_pools().next().unwrap();
     for n in 0..60_000 {
-        pool.lookup(&format!("filler{n}.example.com")).unwrap();
+        pool.lookup(&format!("filler{n}.example.com"));
     }
     let cache = home.path().join("fake-ip.cache");
     let before = std::fs::metadata(&cache).ok().map(|meta| meta.len());
@@ -2979,8 +2984,8 @@ async fn provider_definition_follows_the_live_winner_and_its_published_content()
 proxy-groups: [{name: g, type: select, use: [p]}]
 ";
     let body = "proxies:
-  - {name: n-a, type: zerotier}
-  - {name: n-b, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: n-a, type: zerotier, server: 192.0.2.1}
+  - {name: n-b, type: socks5, server: 192.0.2.3, port: 1080}
 ";
     let file = home.path().join("p.yaml");
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
@@ -2992,9 +2997,10 @@ proxy-groups: [{name: g, type: select, use: [p]}]
     engine.host_setup(setup_request()).await.unwrap();
     let out = engine.outbounds().unwrap();
     let provider = out.provider("p").unwrap();
-    provider.initial().await.unwrap();
+    concord_group::Contents::initial(&*provider).await.unwrap();
     let winner = out.node("same").unwrap();
     assert_eq!(winner.provider().map(AsRef::as_ref), Some("p"));
+    assert_eq!(winner.type_name(), "ZeroTier");
     let definition = || engine.proxy_definition("same".into());
     assert_eq!(definition().await.unwrap().unwrap()["server"], "192.0.2.1");
     let changed = body.replace("192.0.2.1", "192.0.2.2");

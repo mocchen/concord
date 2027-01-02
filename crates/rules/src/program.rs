@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwapOption;
 use concord_common::sync::lock;
+use concord_common::{Network, RuleKind};
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 
 use crate::geo::{GeoError, GeoFile, GeoStore};
-use crate::kind::RuleKind;
+use crate::need::{Reads, network_bit};
 use crate::prog::Prog;
 use crate::ruleset::{RuleSetHandle, RuleSetStore};
 use crate::run::{Frame, Run};
@@ -46,31 +47,13 @@ pub enum Step<'p> {
     Done,
     NeedIp,
     NeedProcess,
+    /// What the client sends first, for a PROTOCOL rule.
+    NeedProtocol,
     /// The verdict of a rule script, which goes into `RouteState::scripts` under `id`.
     NeedScript {
         id: u32,
         name: &'p str,
     },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Demands {
-    pub domain: bool,
-    pub ip: bool,
-    pub resolve_ip: bool,
-    pub process: bool,
-    /// Some rule reads an HTTP request: URL-REGEX or USER-AGENT.
-    pub http: bool,
-}
-
-impl Demands {
-    pub(crate) fn merge(&mut self, other: Demands) {
-        self.domain |= other.domain;
-        self.ip |= other.ip;
-        self.resolve_ip |= other.resolve_ip;
-        self.process |= other.process;
-        self.http |= other.http;
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -139,36 +122,17 @@ pub enum CompileError {
     TooManyTargets,
 }
 
-impl CompileError {
-    /// Set when the failure is an absent geo file, which the caller may download and retry.
-    pub fn invalid_geo_file(&self) -> Option<GeoFile> {
-        match self {
-            CompileError::Geo { source, .. } => source.invalid_file(),
-            _ => None,
-        }
-    }
-
-    pub fn missing_geo_file(&self) -> Option<GeoFile> {
-        match self {
-            CompileError::Geo {
-                source: GeoError::Missing { file, .. },
-                ..
-            } => Some(*file),
-            _ => None,
-        }
-    }
-}
-
 pub struct RouteProgram {
     /// Index 0 is the main list, `n + 1` the n-th sub-rule list.
     pub(crate) progs: Box<[Prog]>,
     pub(crate) sub_rule_names: Box<[Box<str>]>,
     pub(crate) targets: Box<[Box<str>]>,
-    pub(crate) rule_sets: Box<[(Arc<RuleSetHandle>, bool, bool)]>,
-    /// The sets among `rule_sets` that are or may turn out classical, once each: only their
-    /// contents can ask for the HTTP request.
+    /// The rule sets that are or may turn out classical, once each: only their contents can
+    /// ask for the HTTP request or for what a client opens with.
     pub(crate) classical: Box<[Arc<RuleSetHandle>]>,
-    pub(crate) demands: Demands,
+    /// What its own rules read, its sets' aside.
+    pub(crate) reads: Reads,
+    pub(crate) modules_match_names: bool,
     pub(crate) deferred_geo: Box<[GeoFile]>,
     /// The rule scripts by the index `Node::Script` names them with.
     pub(crate) scripts: Box<[Box<str>]>,
@@ -267,26 +231,20 @@ impl RouteProgram {
         &self.deferred_geo
     }
 
-    pub fn demands(&self) -> Demands {
-        let mut demands = self.demands;
-        for (handle, src, resolves) in self.rule_sets.iter() {
-            let mut inner = handle.load().demands();
-            if *src {
-                inner.ip = false;
-            }
-            inner.resolve_ip &= *resolves;
-            demands.merge(inner);
-        }
-        demands
+    /// Whether a rule of its own or of one of its sets reads an HTTP request.
+    pub fn reads_http(&self) -> bool {
+        self.reads.http || self.classical.iter().any(|set| set.load().reads().http)
     }
 
-    /// As `demands().http`, asking only the sets whose contents can change it.
-    pub fn reads_http(&self) -> bool {
-        self.demands.http
-            || self
-                .classical
-                .iter()
-                .any(|handle| handle.load().demands().http)
+    /// Whether a rule of a module matches by name. A set of any behavior but `ipcidr` may.
+    pub fn modules_match_names(&self) -> bool {
+        self.modules_match_names
+    }
+
+    /// Whether a rule of its own or of one of its sets asks what a client of `network` opens with.
+    pub fn reads_protocol(&self, network: Network) -> bool {
+        let asks = |reads: Reads| reads.opening & network_bit(network) != 0;
+        asks(self.reads) || self.classical.iter().any(|set| asks(set.load().reads()))
     }
 
     pub fn rule_at(&self, rule: RuleRef) -> RuleInfo<'_> {

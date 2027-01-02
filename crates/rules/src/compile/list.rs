@@ -5,9 +5,8 @@ use std::net::IpAddr;
 
 use concord_config::rule::{Cond, RuleDef};
 
-use super::{Cx, Loc, ip_view, node_for_cond, node_for_def, regex, rule_target, url_regex};
+use super::{Cx, Loc, node_for_cond, node_for_def, regex, rule_target, url_regex};
 use crate::eval::Node;
-use crate::kind::RuleKind;
 use crate::payload::rule_payload;
 use crate::prog::{Op, Prog, host_match};
 use crate::program::CompileError;
@@ -24,11 +23,7 @@ enum Class {
 
 fn class_of(def: &RuleDef) -> Class {
     match &def.cond {
-        Cond::Domain(_)
-        | Cond::DomainSuffix(_)
-        | Cond::DomainKeyword(_)
-        | Cond::DomainWildcard(_)
-        | Cond::DomainRegex(_) => Class::Domain(def.extended),
+        cond if cond.is_domain() => Class::Domain(def.extended),
         Cond::IpCidr(_) | Cond::IpCidr6(_) | Cond::SrcIpCidr(_) => {
             let src = def.src || matches!(def.cond, Cond::SrcIpCidr(_));
             Class::Ip {
@@ -58,7 +53,7 @@ struct OpenRun<D> {
 impl<D: Borrow<RuleDef>> OpenRun<D> {
     fn new(class: Class, start: usize, cx: &mut Cx<'_>) -> Self {
         if class == Class::Url {
-            cx.demands.http = true;
+            cx.reads.http = true;
         }
         OpenRun {
             class,
@@ -142,7 +137,6 @@ impl ListBuilder {
     ) -> Result<(), CompileError> {
         let idx = index as u32;
         if let Some(how) = host_match(def) {
-            cx.demands.domain = true;
             self.ops.push(Op::Host {
                 idx,
                 how,
@@ -215,13 +209,11 @@ impl ListBuilder {
         }
         match run.class {
             Class::Domain(extended) => {
-                cx.demands.domain = true;
                 let built = DomainRun::build(start, end, extended, run.domains);
                 self.domain_runs.push(built);
                 self.ops.push(Op::Domain(self.domain_runs.len() as u32 - 1));
             }
             Class::Ip { src, resolves } => {
-                ip_view(cx, src, resolves);
                 self.ip_runs
                     .push(IpRun::build(start, end, src, resolves, &run.nets));
                 self.ops.push(Op::Ip(self.ip_runs.len() as u32 - 1));
@@ -235,10 +227,17 @@ impl ListBuilder {
 pub(super) fn compile_list<D: Borrow<RuleDef>>(
     cx: &mut Cx<'_>,
     defs: impl Iterator<Item = Result<D, CompileError>>,
+    of_modules: usize,
 ) -> Result<Prog, CompileError> {
     let mut list = ListCompiler::new(cx);
-    for def in defs {
-        list.push(cx, def?)?;
+    for (index, def) in defs.enumerate() {
+        let def = def?;
+        if index < of_modules {
+            cx.modules_match_names |= cx.matches_names(&def.borrow().cond);
+        } else if index == of_modules && cx.modules_match_names {
+            list.end_modules(cx)?;
+        }
+        list.push(cx, def)?;
     }
     list.finish(cx)
 }
@@ -288,14 +287,12 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
         };
         let mut node = None;
         if class == Class::Other && !cx.is_program() {
-            let demands = cx.demands;
-            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.demands = demands)?);
+            let reads = cx.reads;
+            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.reads = reads)?);
         }
-        self.list.table.push(
-            RuleKind::of(&rule.cond, rule.src),
-            target,
-            &rule_payload(rule),
-        );
+        self.list
+            .table
+            .push(rule.cond.kind(rule.src), target, &rule_payload(rule));
         if let Some(run) = self.open.take_if(|run| run.class != class) {
             self.list.close(cx, run, self.merge_min, section)?;
         }
@@ -319,6 +316,16 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
                 .get_or_insert_with(|| OpenRun::new(class, index, cx))
                 .add(def, self.merge_min, section, &self.list.table)?;
         }
+        Ok(())
+    }
+
+    fn end_modules(&mut self, cx: &mut Cx<'_>) -> Result<(), CompileError> {
+        if let Some(run) = self.open.take() {
+            self.list
+                .close(cx, run, self.merge_min, self.section.as_ref())?;
+        }
+        let next = self.list.table.len() as u32;
+        self.list.ops.push(Op::ModulesEnd(next));
         Ok(())
     }
 

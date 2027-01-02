@@ -13,11 +13,11 @@ use tokio::sync::OnceCell;
 
 use crate::client::ClientRef;
 use crate::dialer::Cx;
-use crate::engine::Resolver;
-use crate::lru::LruCache;
+use crate::engine::{Resolver, families};
 use crate::msg;
 use crate::resolver::batch_exchange;
 use crate::system::udp_client;
+use concord_common::lru::LruCache;
 
 const SCRIPT_CACHE_SIZE: usize = 4096;
 
@@ -263,11 +263,10 @@ impl Resolver {
         initiator: Initiator,
     ) -> io::Result<Option<LookupIps>> {
         const BOTH: [RecordType; 2] = [RecordType::A, RecordType::AAAA];
-        let wanted: &[RecordType] = match version {
-            IpVersion::Ipv4 => &BOTH[..1],
-            IpVersion::Ipv6 => &BOTH[1..],
-            _ if self.dial.ipv6() => &BOTH,
-            _ => &BOTH[..1],
+        let wanted: &[RecordType] = match families(version, self.dial.ipv6()) {
+            (true, true) => &BOTH,
+            (false, _) => &BOTH[1..],
+            (true, false) => &BOTH[..1],
         };
         let kept: Option<Vec<Message>> = wanted
             .iter()

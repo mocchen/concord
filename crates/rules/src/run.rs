@@ -53,6 +53,7 @@ pub struct Run<'p> {
     program: &'p RouteProgram,
     frames: SmallVec<[Frame; 4]>,
     root: u32,
+    past_modules: bool,
     pending: Option<Advance>,
     replay: u32,
     observed: Observed,
@@ -77,6 +78,7 @@ impl<'p> Run<'p> {
             program,
             frames,
             root: 0,
+            past_modules: false,
             pending: None,
             replay: 0,
             observed: Observed::default(),
@@ -179,6 +181,7 @@ impl<'p> Run<'p> {
         self.pending = None;
         self.replay = 0;
         self.root = 0;
+        self.past_modules = prog != 0;
         self.url_hits = None;
         self.seg_start = 0;
     }
@@ -283,7 +286,7 @@ impl<'p> Run<'p> {
         track: &mut T,
     ) -> Step<'p> {
         let program = self.program;
-        let names = Names::of(state);
+        let names = Names::of(state, !self.past_modules);
         let mut ev = Ev::new(
             flow,
             state,
@@ -313,7 +316,10 @@ impl<'p> Run<'p> {
                 self.eval_op_sub(prog, op, frame.pos, &mut ev)
             };
             match outcome {
-                Outcome::Yield(step) => break step,
+                Outcome::Yield(step) => {
+                    self.replay = ev.counted;
+                    break step;
+                }
                 Outcome::Next => {
                     if ev.trial {
                         self.leave_undecided(prog, op, &ev, track);
@@ -463,6 +469,13 @@ impl<'p> Run<'p> {
                     self.ip_run(run, ev, pos, track)
                 }
             },
+            Op::ModulesEnd(_) => {
+                self.past_modules = true;
+                if ev.state.host.is_none() {
+                    ev.host = "";
+                }
+                Outcome::Next
+            }
         };
         (outcome, miss_end)
     }
@@ -558,12 +571,7 @@ impl<'p> Run<'p> {
         if track.all_disabled(start, run.end) {
             return Outcome::Next;
         }
-        let ip = if run.src {
-            Ok(ev.src_ip())
-        } else {
-            ev.dst_ip(run.resolves)
-        };
-        match ip {
+        match ev.ip(run.src, run.resolves) {
             Err(why) => Outcome::Yield(self.yielded(why)),
             Ok(None) => {
                 track.record_run(start, run.end, None);
@@ -588,13 +596,11 @@ impl<'p> Run<'p> {
         )
     }
 
-    fn yielded(&mut self, why: Yield) -> Step<'p> {
+    fn yielded(&self, why: Yield) -> Step<'p> {
         match why {
-            Yield::Ip(counted) => {
-                self.replay = counted;
-                Step::NeedIp
-            }
+            Yield::Ip => Step::NeedIp,
             Yield::Process => Step::NeedProcess,
+            Yield::Protocol => Step::NeedProtocol,
             Yield::Script(id) => Step::NeedScript {
                 id,
                 name: self.program.script_name(id),

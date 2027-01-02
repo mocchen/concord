@@ -33,8 +33,8 @@ impl Hooks {
         let core = &engine.core;
         let script = core
             .config
-            .rules
-            .script_by_name(kind, name)
+            .scripts
+            .by_name(kind, name)
             .ok_or_else(|| ScriptError("no such script".to_string()))?;
         let mut invocation = ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
         fill(&mut invocation);
@@ -134,7 +134,7 @@ fn dns_answer(done: &Value) -> Result<DnsScriptAnswer, ScriptError> {
             .get("ttl")
             .and_then(Value::as_f64)
             .filter(|seconds| *seconds > 0.0 && seconds.is_finite())
-            .map(Duration::from_secs_f64);
+            .map(|seconds| Duration::from_secs_f64(seconds.min(f64::from(u32::MAX))));
         return Ok(match ips.is_empty() {
             true => DnsScriptAnswer::Resolve,
             false => DnsScriptAnswer::Addresses { ips, ttl },

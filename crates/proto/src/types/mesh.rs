@@ -23,18 +23,30 @@ pub enum MeshState {
     Failed,
 }
 
-/// Where an interactive login stands.
+/// What `mesh.login` signs in with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshLoginBy {
+    /// A link the user opens.
+    #[default]
+    Link,
+    /// The configured auth key, even one a logout set aside. A refusal ends the login: it is
+    /// not sent again, and no link takes its place.
+    AuthKey,
+}
+
+/// Where a login stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum MeshLogin {
     /// None is under way.
     #[default]
     Idle,
-    /// A link has been asked for and has not arrived.
+    /// Under way, with no link to open yet.
     Fetching,
     /// The link the user has to open.
     Ready { url: String },
-    /// Why there is no link. `mesh.login` asks again; nothing else does.
+    /// Why. A bad key, a refusal or a browser login ends one by `authKey`; all else is retried.
     Failed { error: String },
 }
 
@@ -46,9 +58,56 @@ pub enum MeshPath {
     Relay,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshHttpsState {
+    Idle,
+    Issuing,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshHttpsFault {
+    Unsupported,
+    RateLimited,
+    Unreachable,
+    Storage,
+}
+
 dto! {
     pub struct MeshParams {
         pub network: MeshNetwork,
+    }
+
+    pub struct MeshSetHttpsParams {
+        pub network: MeshNetwork,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub https: Option<MeshHttpsPermit>,
+    }
+
+    pub struct MeshHttpsPermit {
+        pub name: String,
+        pub to: u16,
+        /// The core writes no key while this is false, see `docs/compatibility.md`.
+        pub protected: bool,
+    }
+
+    pub struct MeshHttps {
+        pub state: MeshHttpsState,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fault: Option<MeshHttpsFault>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retry_at: Option<i64>,
+    }
+
+    pub struct MeshLoginParams {
+        pub network: MeshNetwork,
+        #[serde(default)]
+        pub by: MeshLoginBy,
     }
 
     pub struct MeshWatchParams {
@@ -94,6 +153,7 @@ dto! {
         /// The `id` of the exit node in use, empty for none.
         pub exit_node: String,
         pub peers: Vec<MeshPeer>,
+        pub https: MeshHttps,
     }
 
     pub struct MeshPingParams {

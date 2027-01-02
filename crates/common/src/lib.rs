@@ -2,6 +2,7 @@
 //! dependency, so `concord-config` and `concord-rules` can use them without tokio.
 
 pub mod addr;
+#[cfg(feature = "io")]
 pub mod backoff;
 #[cfg(feature = "io")]
 pub mod basic;
@@ -12,12 +13,17 @@ pub mod console;
 pub mod domain;
 pub mod escape;
 mod excerpt;
+mod flow_protocol;
 pub mod http_text;
+pub mod lru;
 pub mod meta;
 pub mod options;
+pub mod plugin;
 pub mod pressure;
 pub mod quota;
 pub mod redirect;
+mod rule_kind;
+pub mod seen;
 pub mod sync;
 mod timing;
 pub mod tls_wire;
@@ -36,6 +42,8 @@ pub const VERSION: &str = env!("CONCORD_VERSION");
 pub mod addr_codec;
 #[cfg(feature = "io")]
 pub mod conn;
+#[cfg(feature = "io")]
+pub mod decryption;
 #[cfg(feature = "io")]
 pub mod dial;
 #[cfg(feature = "io")]
@@ -97,6 +105,7 @@ pub const PRODUCT_NAME: &str = match option_env!("CONCORD_PRODUCT_NAME") {
 pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
 pub use clock::ClockOffset;
 pub use excerpt::Excerpt;
+pub use flow_protocol::FlowProtocol;
 pub use meta::{
     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
     Special, UdpFlow, next_conn,
@@ -105,11 +114,14 @@ pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, Test
 #[cfg(any(test, feature = "testing"))]
 pub use pressure::memory_pressure;
 pub use pressure::{MemoryPressure, under_memory_pressure};
+pub use rule_kind::RuleKind;
 pub use timing::{ConnStep, ConnTiming};
 pub use window::{H2WindowLimit, QuicWindowLimit};
 
 #[cfg(feature = "io")]
 pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKind};
+#[cfg(feature = "io")]
+pub use decryption::{Decryption, Undecrypted};
 #[cfg(feature = "io")]
 pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 #[cfg(feature = "io")]
@@ -120,15 +132,15 @@ pub use event::{
 };
 #[cfg(feature = "io")]
 pub use flow::{
-    Answer, FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher,
-    UdpAssoc, UdpReply, UdpRound, open_udp_assoc,
+    Answer, AnswerGate, FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch,
+    SocketWatcher, UdpAssoc, UdpReply, UdpRound, open_udp_assoc,
 };
 #[cfg(feature = "io")]
 pub use outbound::{
     DialCx, DialEnv, Found, HostResolver, IdleConnections, LookupIps, MeshName, NameAnswer,
     NodeDialer, Outbound, OutboundInfo, SockOpts, SocketFactory, Underlay, arrange, candidates,
 };
-pub use outbound_kind::OutboundKind;
+pub use outbound_kind::{OutboundKind, Unavailable};
 #[cfg(feature = "io")]
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
